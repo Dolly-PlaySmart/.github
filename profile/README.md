@@ -72,7 +72,7 @@ imported by both playsmart-app and child games.
 
 **Unity dev (parent app / games)**
 Start with playsmart-app README, then playsmart-extension-sdk.
-Adding a new game? Use the dolly-starter-unity template + GitBook guide.
+Adding a new game? Use the dolly-starter-unity template + the [New Game Integration Guide](https://github.com/Dolly-PlaySmart/dolly-docs/blob/main/play-smart/new-game-integration-guide/README.md).
 
 
 **Backend dev**
@@ -80,7 +80,7 @@ Start with playsmart-api README.
 
 
 **New to the project?**
-Read the GitBook first (architecture + onboarding), then the repo READMEs.
+Read the [Dolly docs](https://github.com/Dolly-PlaySmart/dolly-docs) first (architecture + onboarding), then the repo READMEs.
 
 
 ---
@@ -89,7 +89,7 @@ Read the GitBook first (architecture + onboarding), then the repo READMEs.
 ## Documentation
 
 
-📖 [Play Smart GitBook](https://app.gitbook.com/o/0UAIVIFxd9k5njYkK5ZJ/s/Kzr1uYpJ9HqZ6hUT9miW/) — architecture, integration guides, onboarding
+📖 [Dolly docs](https://github.com/Dolly-PlaySmart/dolly-docs) — architecture, integration guides, onboarding
 
 
 ---
