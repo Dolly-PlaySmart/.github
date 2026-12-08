@@ -17,7 +17,6 @@ Org-wide configuration for the [Dolly-PlaySmart](https://github.com/Dolly-PlaySm
 | `.github/scripts/health-check.js` | Health bot logic. |
 | `.github/workflows/README.md` | Caller snippets and inputs for the reusable workflows. |
 | `.github/scripts/README.md` | Health bot configuration and required secrets. |
-| `docs/` | Source of truth for cross-repo GitBook pages (e.g. `api-reference.md`). |
 
 ## Reusable CI workflows
 
@@ -56,6 +55,6 @@ Every repo in `Dolly-PlaySmart` follows:
 - `.github/CODEOWNERS`.
 - Branch protection on the default branch (org-level ruleset `playsmart-default-protection`).
 
-## GitBook source-of-truth docs
+## Documentation
 
-Cross-repo documentation lives under `docs/` and is published to the [Play Smart GitBook space](https://app.gitbook.com/o/0UAIVIFxd9k5njYkK5ZJ/s/auNETYTf2fr8zT53VQgb/) via Git Sync. Edit the markdown here, the page updates on merge.
+Cross-repo documentation lives in the private repo [Dolly-PlaySmart/dolly-docs](https://github.com/Dolly-PlaySmart/dolly-docs). The API Reference is [`play-smart/api-reference.md`](https://github.com/Dolly-PlaySmart/dolly-docs/blob/main/play-smart/api-reference.md).
