@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Google Play releases for the Play Smart Android apps.
+
+Used by the android-build-and-publish and android-promote-production workflows.
+Standard library only. The access token comes from PLAY_ACCESS_TOKEN (Workload
+Identity Federation, scope androidpublisher). Every change goes through one
+edit: insert, change, validate, then commit or delete.
+
+Commands:
+  next-version-code  print the highest versionCode Play knows for the app, plus 1
+  upload             upload an AAB and release it on the internal track
+  promote            copy an internal release to production (staged or 100 %)
+  rollout            raise, halt, resume or complete the production rollout
+  status             print the internal and production releases
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://androidpublisher.googleapis.com/androidpublisher/v3"
+UPLOAD_API = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3"
+NOTES_MAX = 500
+
+
+class PlayError(Exception):
+    def __init__(self, status, message):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+
+
+def token():
+    value = os.environ.get("PLAY_ACCESS_TOKEN", "")
+    if not value:
+        sys.exit("PLAY_ACCESS_TOKEN is not set")
+    return value
+
+
+def request(method, url, body=None, data=None, content_type=None, timeout=120):
+    headers = {"Authorization": "Bearer " + token()}
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    elif data is not None:
+        payload = data
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    req = urllib.request.Request(url, data=payload, method=method, headers=headers)
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")
+            try:
+                message = json.loads(text).get("error", {}).get("message", text)
+            except ValueError:
+                message = text
+            if e.code in (500, 502, 503, 504) and attempt < 3:
+                time.sleep(2 ** attempt * 5)
+                continue
+            raise PlayError(e.code, message) from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 3:
+                time.sleep(2 ** attempt * 5)
+                continue
+            raise PlayError(0, str(e)) from None
+    raise PlayError(0, "unreachable")
+
+
+def app(pkg):
+    return f"{API}/applications/{urllib.parse.quote(pkg, safe='')}"
+
+
+class Edit:
+    """One Play edit. Deleted on exit unless committed."""
+
+    def __init__(self, pkg):
+        self.pkg = pkg
+        self.id = None
+        self.committed = False
+
+    def __enter__(self):
+        self.id = request("POST", f"{app(self.pkg)}/edits", body={})["id"]
+        return self
+
+    def __exit__(self, *exc):
+        if not self.committed and self.id:
+            try:
+                request("DELETE", self.url())
+            except PlayError:
+                pass
+        return False
+
+    def url(self, path=""):
+        return f"{app(self.pkg)}/edits/{self.id}{path}"
+
+    def track(self, name):
+        try:
+            return request("GET", self.url(f"/tracks/{name}"))
+        except PlayError as e:
+            if e.status == 404:
+                return {"track": name, "releases": []}
+            raise
+
+    def put_track(self, name, releases):
+        return request("PUT", self.url(f"/tracks/{name}"), body={"track": name, "releases": releases})
+
+    def validate(self):
+        request("POST", self.url(":validate"))
+
+    def commit(self):
+        request("POST", self.url(":commit"))
+        self.committed = True
+
+
+def codes(release):
+    return [int(c) for c in release.get("versionCodes") or []]
+
+
+def known_version_codes(edit):
+    found = set()
+    for b in request("GET", edit.url("/bundles")).get("bundles") or []:
+        found.add(int(b["versionCode"]))
+    for a in request("GET", edit.url("/apks")).get("apks") or []:
+        found.add(int(a["versionCode"]))
+    for t in request("GET", edit.url("/tracks")).get("tracks") or []:
+        for r in t.get("releases") or []:
+            found.update(codes(r))
+    return found
+
+
+def notes(text):
+    text = (text or "").strip()
+    if not text:
+        return []
+    return [{"language": "en-US", "text": text[:NOTES_MAX]}]
+
+
+def summary(lines):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    text = "\n".join(lines) + "\n"
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+    print(text)
+
+
+def output(name, value):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+    print(f"{name}={value}")
+
+
+def describe(release):
+    fraction = release.get("userFraction")
+    rollout = f", {round(float(fraction) * 100, 2)} %" if fraction is not None else ""
+    return f"{release.get('name') or '-'} ({', '.join(map(str, codes(release))) or '-'}), {release.get('status')}{rollout}"
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_next_version_code(args):
+    with Edit(args.package) as edit:
+        found = known_version_codes(edit)
+    highest = max(found) if found else 0
+    floor = args.at_least or 0
+    output("version_code", max(highest + 1, floor))
+    output("play_highest_version_code", highest)
+
+
+def cmd_upload(args):
+    with open(args.aab, "rb") as f:
+        data = f.read()
+    release_notes = ""
+    if args.notes_file and os.path.exists(args.notes_file):
+        with open(args.notes_file, encoding="utf-8") as f:
+            release_notes = f.read()
+    with Edit(args.package) as edit:
+        if args.version_code in known_version_codes(edit):
+            sys.exit(f"versionCode {args.version_code} already exists on Play for {args.package}")
+        print(f"Uploading {args.aab} ({len(data) / 1e6:.1f} MB)")
+        bundle = request(
+            "POST",
+            f"{UPLOAD_API}/applications/{urllib.parse.quote(args.package, safe='')}"
+            f"/edits/{edit.id}/bundles?uploadType=media&ackBundleInstallationWarning=true",
+            data=data,
+            timeout=1800,
+        )
+        uploaded = int(bundle["versionCode"])
+        if uploaded != args.version_code:
+            sys.exit(f"The AAB carries versionCode {uploaded}, expected {args.version_code}")
+        if args.mapping and os.path.exists(args.mapping):
+            with open(args.mapping, "rb") as f:
+                request(
+                    "POST",
+                    f"{UPLOAD_API}/applications/{urllib.parse.quote(args.package, safe='')}"
+                    f"/edits/{edit.id}/apks/{uploaded}/deobfuscationFiles/proguard?uploadType=media",
+                    data=f.read(),
+                    timeout=600,
+                )
+        release = {
+            "name": args.release_name,
+            "versionCodes": [str(uploaded)],
+            "status": "completed",
+        }
+        if notes(release_notes):
+            release["releaseNotes"] = notes(release_notes)
+        edit.put_track("internal", [release])
+        edit.validate()
+        edit.commit()
+    summary([
+        f"### {args.package}: {args.release_name} on internal testing",
+        "",
+        f"- versionCode: `{uploaded}`",
+        f"- sha256: `{bundle.get('sha256', '')}`",
+        f"- Promote with the **Android promote to production** workflow in Dolly-PlaySmart/.github.",
+    ])
+
+
+def pick_internal_release(edit, version_code):
+    internal = edit.track("internal").get("releases") or []
+    if version_code:
+        for r in internal:
+            if version_code in codes(r):
+                return r
+        sys.exit(f"versionCode {version_code} is not on the internal track of {edit.pkg}")
+    active = [r for r in internal if r.get("status") == "completed" and codes(r)]
+    if not active:
+        sys.exit(f"No completed release on the internal track of {edit.pkg}")
+    return max(active, key=lambda r: max(codes(r)))
+
+
+def cmd_promote(args):
+    rollout = float(args.rollout)
+    if not 0 < rollout <= 100:
+        sys.exit("rollout must be in ]0, 100]")
+    with Edit(args.package) as edit:
+        source = pick_internal_release(edit, args.version_code)
+        vc = max(codes(source))
+        production = edit.track("production").get("releases") or []
+        live = [c for r in production if r.get("status") in ("completed", "inProgress", "halted") for c in codes(r)]
+        if live and vc <= max(live):
+            sys.exit(f"{args.package}: versionCode {vc} is not above production ({max(live)})")
+        release = {"name": source.get("name") or str(vc), "versionCodes": [str(vc)]}
+        if rollout >= 100:
+            release["status"] = "completed"
+        else:
+            release["status"] = "inProgress"
+            release["userFraction"] = round(rollout / 100.0, 4)
+        if args.notes_mode == "copy":
+            if source.get("releaseNotes"):
+                release["releaseNotes"] = source["releaseNotes"]
+        elif args.notes_mode == "custom":
+            release["releaseNotes"] = notes(args.notes_text)
+        edit.put_track("production", [release])
+        edit.validate()
+        if args.dry_run:
+            verdict = "validated by Google, not sent (dry run)"
+        else:
+            edit.commit()
+            verdict = "sent to Google review"
+    summary([f"- **{args.package}**: {describe(release)}: {verdict}"])
+
+
+def cmd_rollout(args):
+    with Edit(args.package) as edit:
+        releases = edit.track("production").get("releases") or []
+        staged = [r for r in releases if r.get("status") in ("inProgress", "halted")]
+        if not staged:
+            sys.exit(f"{args.package}: no staged production release to change")
+        target = max(staged, key=lambda r: max(codes(r)))
+        if args.action == "halt":
+            target["status"] = "halted"
+        elif args.action == "resume":
+            target["status"] = "inProgress"
+        elif args.action == "complete":
+            target["status"] = "completed"
+            target.pop("userFraction", None)
+        elif args.action == "set":
+            rollout = float(args.rollout)
+            if not 0 < rollout <= 100:
+                sys.exit("rollout must be in ]0, 100]")
+            if rollout >= 100:
+                target["status"] = "completed"
+                target.pop("userFraction", None)
+            else:
+                current = float(target.get("userFraction") or 0)
+                if rollout / 100.0 < current:
+                    sys.exit(f"{args.package}: a rollout cannot go down ({current * 100} % now)")
+                target["status"] = "inProgress"
+                target["userFraction"] = round(rollout / 100.0, 4)
+        if target["status"] == "completed":
+            # A completed release replaces the one it was rolling out over.
+            releases = [target]
+        edit.put_track("production", releases)
+        edit.validate()
+        if args.dry_run:
+            verdict = "validated by Google, not sent (dry run)"
+        else:
+            edit.commit()
+            verdict = "done"
+    summary([f"- **{args.package}**: {describe(target)}: {verdict}"])
+
+
+def cmd_status(args):
+    with Edit(args.package) as edit:
+        lines = [f"- **{args.package}**"]
+        for name in ("internal", "production"):
+            for r in edit.track(name).get("releases") or []:
+                lines.append(f"  - {name}: {describe(r)}")
+    summary(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("next-version-code")
+    s.add_argument("--package", required=True)
+    s.add_argument("--at-least", type=int, default=0)
+    s.set_defaults(func=cmd_next_version_code)
+
+    s = sub.add_parser("upload")
+    s.add_argument("--package", required=True)
+    s.add_argument("--aab", required=True)
+    s.add_argument("--version-code", type=int, required=True)
+    s.add_argument("--release-name", required=True)
+    s.add_argument("--notes-file")
+    s.add_argument("--mapping")
+    s.set_defaults(func=cmd_upload)
+
+    s = sub.add_parser("promote")
+    s.add_argument("--package", required=True)
+    s.add_argument("--version-code", type=int, default=0)
+    s.add_argument("--rollout", default="100")
+    s.add_argument("--notes-mode", choices=["none", "copy", "custom"], default="none")
+    s.add_argument("--notes-text", default="")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_promote)
+
+    s = sub.add_parser("rollout")
+    s.add_argument("--package", required=True)
+    s.add_argument("--action", choices=["set", "halt", "resume", "complete"], required=True)
+    s.add_argument("--rollout", default="100")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_rollout)
+
+    s = sub.add_parser("status")
+    s.add_argument("--package", required=True)
+    s.set_defaults(func=cmd_status)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except PlayError as e:
+        sys.exit(f"{getattr(args, 'package', '')}: Play API error: {e}")
+
+
+if __name__ == "__main__":
+    main()
