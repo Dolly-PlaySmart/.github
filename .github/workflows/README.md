@@ -124,3 +124,52 @@ BrandKit/
 Unity `.meta`, `.psd` and hidden files are ignored. Files up to 300 MB.
 
 **Game names in the library.** Thrillz, Play Smart, Pengudoku, Knife King, Tower Smash, Mahjong Mania, Screw Scramble, Riddle Rails, Solitaire Stars, Black Jack, Bubble Shooter, Arrow Go!, Color Cascade, Fish Escape, Word Search Wonder, Glyph Garden, Checkmate Chess, Clue Cases, Draw Dots, Liquid Lab, Block Blitz, Color Block Escape.
+
+## android-build-and-publish.yml
+
+Builds a signed AAB of a Play Smart Unity project and releases it on the Google Play internal testing track. Production is out of its reach. Full process: [Android releases](https://github.com/Dolly-PlaySmart/dolly-docs/blob/main/play-smart/android-releases/README.md).
+
+```yaml
+# .github/workflows/android-release.yml in your game repo
+name: Android release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+jobs:
+  release:
+    uses: Dolly-PlaySmart/.github/.github/workflows/android-build-and-publish.yml@main
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+```
+
+Keep `@main`: the Google identity is granted to this exact workflow ref, and only for `Dolly-PlaySmart/playsmart-*` repos on `main` or `Release/*`.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `release-notes` | commit subject and SHA | Notes of the internal release. |
+| `build-timeout-minutes` | `150` | Unity build job timeout. |
+
+What it does: reads the package, `bundleVersion`, key alias and Unity version from `ProjectSettings`; refuses a project whose `PlaySmartConfig` has `_isDevelopmentEnvironment: 1`; asks Play for the highest versionCode it knows and uses that plus 1; builds with GameCI `unity-builder` and the committed upload key `Android-Keystore/keystore.keystore`; keeps the AAB (and `mapping.txt` when minify is on) as an artifact for 30 days (Play keeps every bundle too); uploads it and releases it on the internal track; writes the version in the run summary.
+
+Secrets: `UNITY_EMAIL`, `UNITY_PASSWORD`, `UNITY_SERIAL`, `GH_TOKEN`, `PLAYSMART_ANDROID_KEYSTORE_PASS`, `PLAYSMART_ANDROID_KEYALIAS_PASS` (org secrets, passed by `secrets: inherit`). No Google key: the job signs in to Google through Workload Identity Federation as `ps-android-internal@steadfast-karma-433913-r9.iam.gserviceaccount.com`.
+
+## android-promote-production.yml
+
+Not reusable: it runs here, from the Actions tab of this repo (**Android promote to production** > **Run workflow**). It promotes the release already on internal testing to production with no rebuild, and manages the staged rollout. Only Kevin and Ayrton can start it; anyone else fails at the first step, and Google refuses the token anyway.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `app` | All apps | One app, or every app in `.github/android-apps.json`. |
+| `apps` | empty | Several apps, comma separated (names or packages). Overrides `app`. |
+| `action` | `promote` | `promote`, `set-rollout` (raise only), `halt`, `resume`, `complete` (100 %), `status`. |
+| `rollout` | `100` | Percentage for `promote` and `set-rollout`. |
+| `version_code` | latest internal | One app only. |
+| `release_notes` | `none` | `none`, `copy from internal` or `custom`. |
+| `release_notes_text` | empty | For `custom`, en-US, 500 characters max. |
+| `dry_run` | `false` | Google validates the change, nothing is sent. |
+
+The Play API calls live in `.github/scripts/play_release.py` (standard library only). A new game goes in `.github/android-apps.json` and in the `app` choice list.

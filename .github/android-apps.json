@@ -1,0 +1,114 @@
+{
+  "apps": [
+    {
+      "name": "Play Smart",
+      "package": "gg.dolly.playsmart",
+      "repo": "playsmart-app"
+    },
+    {
+      "name": "Arrow Go!",
+      "package": "gg.dolly.arrowgo",
+      "repo": "playsmart-arrow-go"
+    },
+    {
+      "name": "Blackjack Stars",
+      "package": "gg.dolly.blackjack",
+      "repo": "playsmart-blackjack"
+    },
+    {
+      "name": "Block Blitz",
+      "package": "gg.dolly.blockblitz",
+      "repo": "playsmart-block-blitz"
+    },
+    {
+      "name": "Bubble Shooter",
+      "package": "gg.dolly.bubbleshooter",
+      "repo": "playsmart-bubble-shooter"
+    },
+    {
+      "name": "Checkmate Chess",
+      "package": "gg.dolly.checkmatechess",
+      "repo": "playsmart-checkmate-chess"
+    },
+    {
+      "name": "Clues – Association Solitaire",
+      "package": "gg.dolly.cluecases",
+      "repo": "playsmart-clue-cases"
+    },
+    {
+      "name": "Color Block Escape",
+      "package": "gg.dolly.colorblockescape",
+      "repo": "playsmart-color-block-escape"
+    },
+    {
+      "name": "Color Cascade",
+      "package": "gg.dolly.colorcascade",
+      "repo": "playsmart-color-cascade"
+    },
+    {
+      "name": "Draw Dots",
+      "package": "gg.dolly.drawdots",
+      "repo": "playsmart-draw-dots"
+    },
+    {
+      "name": "Fish Escape",
+      "package": "gg.dolly.fishescape",
+      "repo": "playsmart-fishescape"
+    },
+    {
+      "name": "Glyph Garden",
+      "package": "gg.dolly.glyphgarden",
+      "repo": "playsmart-glyph-garden"
+    },
+    {
+      "name": "Knife King",
+      "package": "gg.dolly.knifeking",
+      "repo": "playsmart-knife-king"
+    },
+    {
+      "name": "Liquid Lab",
+      "package": "gg.dolly.liquidlab",
+      "repo": "playsmart-liquid-lab"
+    },
+    {
+      "name": "Mahjong Mania",
+      "package": "gg.dolly.mahjongmania",
+      "repo": "playsmart-mahjong-mania"
+    },
+    {
+      "name": "Mahjong Mania 2",
+      "package": "gg.dolly.mahjongmania2",
+      "repo": "playsmart-mahjong-mania2"
+    },
+    {
+      "name": "Pengudoku",
+      "package": "gg.dolly.pengudoku",
+      "repo": "playsmart-pengudoku"
+    },
+    {
+      "name": "Riddle Rails",
+      "package": "gg.dolly.riddlerails",
+      "repo": "playsmart-riddle-rails"
+    },
+    {
+      "name": "Screw Scramble",
+      "package": "gg.dolly.screwscramble",
+      "repo": "playsmart-screw-scramble"
+    },
+    {
+      "name": "Solitaire Stars",
+      "package": "gg.dolly.solitairestars",
+      "repo": "playsmart-solitaire-stars"
+    },
+    {
+      "name": "Tower Smash",
+      "package": "gg.dolly.towersmash",
+      "repo": "playsmart-tower-smash"
+    },
+    {
+      "name": "Word Search Wonders",
+      "package": "gg.dolly.wordsearchwonder",
+      "repo": "playsmart-word-search"
+    }
+  ]
+}

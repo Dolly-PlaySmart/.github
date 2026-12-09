@@ -1,0 +1,197 @@
+name: Android promote to production
+
+# Promotes the release already on the internal testing track to production,
+# with no rebuild, and manages the staged rollout. Allowed for Kevin and
+# Ayrton only: the Google service account behind it can only be reached from
+# this workflow, on main, when one of them starts it.
+#
+# Process doc: https://github.com/Dolly-PlaySmart/dolly-docs/blob/main/play-smart/android-releases/README.md
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App to release. "All apps" means every app in .github/android-apps.json.
+        type: choice
+        default: All apps
+        options:
+          - All apps
+          - Play Smart
+          - "Arrow Go!"
+          - Blackjack Stars
+          - Block Blitz
+          - Bubble Shooter
+          - Checkmate Chess
+          - Clues – Association Solitaire
+          - Color Block Escape
+          - Color Cascade
+          - Draw Dots
+          - Fish Escape
+          - Glyph Garden
+          - Knife King
+          - Liquid Lab
+          - Mahjong Mania
+          - Mahjong Mania 2
+          - Pengudoku
+          - Riddle Rails
+          - Screw Scramble
+          - Solitaire Stars
+          - Tower Smash
+          - Word Search Wonders
+      apps:
+        description: Several apps instead, comma separated (names or packages). Overrides "app".
+        type: string
+        default: ""
+      action:
+        description: What to do.
+        type: choice
+        default: promote
+        options:
+          - promote
+          - set-rollout
+          - halt
+          - resume
+          - complete
+          - status
+      rollout:
+        description: Rollout percentage for promote and set-rollout (100 = everyone).
+        type: string
+        default: "100"
+      version_code:
+        description: versionCode to promote, one app only. Empty = the latest internal release.
+        type: string
+        default: ""
+      release_notes:
+        description: Release notes of the production release.
+        type: choice
+        default: none
+        options:
+          - none
+          - copy from internal
+          - custom
+      release_notes_text:
+        description: Text for custom release notes (en-US, 500 characters max).
+        type: string
+        default: ""
+      dry_run:
+        description: Validate with Google without sending anything.
+        type: boolean
+        default: false
+
+concurrency:
+  group: android-promote-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  WIF_PROVIDER: projects/148539650908/locations/global/workloadIdentityPools/github-android-release/providers/dolly-playsmart
+  PLAY_SERVICE_ACCOUNT: ps-android-production@steadfast-karma-433913-r9.iam.gserviceaccount.com
+  PLAY_SCOPE: https://www.googleapis.com/auth/androidpublisher
+
+jobs:
+  plan:
+    name: Check and plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.apps.outputs.matrix }}
+    steps:
+      - name: Allowed people only
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          REF: ${{ github.ref }}
+        run: |
+          case "$ACTOR" in
+            KevinLvlssNabot|Simerca) ;;
+            *) echo "::error::$ACTOR is not allowed to release to production (Kevin and Ayrton only)"; exit 1 ;;
+          esac
+          [ "$REF" = refs/heads/main ] || { echo "::error::Run this workflow from main"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - name: Resolve the apps
+        id: apps
+        env:
+          APP: ${{ inputs.app }}
+          APPS: ${{ inputs.apps }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          apps = json.load(open(".github/android-apps.json"))["apps"]
+          wanted = os.environ["APPS"].strip() or os.environ["APP"]
+          if wanted == "All apps":
+              chosen = apps
+          else:
+              keys = [w.strip().lower() for w in wanted.split(",") if w.strip()]
+              chosen = []
+              for k in keys:
+                  match = [a for a in apps if k in (a["name"].lower(), a["package"].lower(), a["repo"].lower())]
+                  if not match:
+                      sys.exit(f"::error::Unknown app: {k}")
+                  chosen.extend(m for m in match if m not in chosen)
+          if os.environ["VERSION_CODE"].strip() and len(chosen) != 1:
+              sys.exit("::error::version_code works with one app only")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": chosen}) + "\n")
+          print("\n".join(f"{a['name']} ({a['package']})" for a in chosen))
+          EOF
+
+  play:
+    name: ${{ matrix.name }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: ${{ env.PLAY_SCOPE }}
+          access_token_lifetime: 900s
+          create_credentials_file: false
+
+      - name: ${{ inputs.action }}
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PACKAGE: ${{ matrix.package }}
+          ACTION: ${{ inputs.action }}
+          ROLLOUT: ${{ inputs.rollout }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          NOTES: ${{ inputs.release_notes }}
+          NOTES_TEXT: ${{ inputs.release_notes_text }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          script=.github/scripts/play_release.py
+          dry=()
+          [ "$DRY_RUN" = true ] && dry=(--dry-run)
+          case "$ACTION" in
+            promote)
+              case "$NOTES" in "copy from internal") mode=copy ;; custom) mode=custom ;; *) mode=none ;; esac
+              python3 "$script" promote --package "$PACKAGE" --version-code "${VERSION_CODE:-0}" \
+                --rollout "$ROLLOUT" --notes-mode "$mode" --notes-text "$NOTES_TEXT" "${dry[@]}" ;;
+            set-rollout)
+              python3 "$script" rollout --package "$PACKAGE" --action set --rollout "$ROLLOUT" "${dry[@]}" ;;
+            halt|resume|complete)
+              python3 "$script" rollout --package "$PACKAGE" --action "$ACTION" "${dry[@]}" ;;
+            status)
+              python3 "$script" status --package "$PACKAGE" ;;
+          esac

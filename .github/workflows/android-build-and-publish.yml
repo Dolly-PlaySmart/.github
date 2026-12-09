@@ -1,0 +1,239 @@
+name: Reusable / Android build and publish
+
+# Builds a signed AAB of a Play Smart Unity project and releases it on the
+# Google Play internal testing track. Called from each game repo on push to
+# main (the parent app: its Release/* branches). The versionCode is the
+# highest one Play knows for the app, plus 1. Production is never touched:
+# the service account used here can only release to testing tracks.
+#
+# Process doc: https://github.com/Dolly-PlaySmart/dolly-docs/blob/main/play-smart/android-releases/README.md
+
+on:
+  workflow_call:
+    inputs:
+      release-notes:
+        description: Notes of the internal release. Default is the commit subject and short SHA.
+        type: string
+        default: ""
+      build-timeout-minutes:
+        description: Timeout of the Unity build job.
+        type: number
+        default: 150
+    secrets:
+      UNITY_EMAIL:
+        required: true
+      UNITY_PASSWORD:
+        required: true
+      UNITY_SERIAL:
+        required: true
+      GH_TOKEN:
+        description: Reads the private Play Smart SDK repos during package resolution.
+        required: true
+      PLAYSMART_ANDROID_KEYSTORE_PASS:
+        required: true
+      PLAYSMART_ANDROID_KEYALIAS_PASS:
+        required: true
+
+concurrency:
+  group: android-release-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  WIF_PROVIDER: projects/148539650908/locations/global/workloadIdentityPools/github-android-release/providers/dolly-playsmart
+  PLAY_SERVICE_ACCOUNT: ps-android-internal@steadfast-karma-433913-r9.iam.gserviceaccount.com
+  PLAY_SCOPE: https://www.googleapis.com/auth/androidpublisher
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      package: ${{ steps.project.outputs.package }}
+      version_name: ${{ steps.project.outputs.version_name }}
+      alias: ${{ steps.project.outputs.alias }}
+      unity_version: ${{ steps.project.outputs.unity_version }}
+      version_code: ${{ steps.code.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Dolly-PlaySmart/.github
+          ref: main
+          path: .release-tools
+          sparse-checkout: .github/scripts
+
+      - name: Read and check the project settings
+        id: project
+        run: |
+          set -euo pipefail
+          PS="$RUNNER_TEMP/ProjectSettings.asset"
+          tr -d '\r' < ProjectSettings/ProjectSettings.asset > "$PS"
+          block() { awk -v key="  $1:" '$0 == key {f=1; next} f && /^    Android:/ {sub(/^    Android: ?/, ""); print; exit} f && !/^    / {exit}' "$PS"; }
+          package=$(block applicationIdentifier)
+          defines=$(block scriptingDefineSymbols)
+          version_name=$(sed -n 's/^  bundleVersion: //p' "$PS" | head -1)
+          alias=$(sed -n 's/^  AndroidKeyaliasName: //p' "$PS" | head -1)
+          keystore=$(sed -n 's/^  AndroidKeystoreName: //p' "$PS" | head -1)
+          unity_version=$(tr -d '\r' < ProjectSettings/ProjectVersion.txt | sed -n 's/^m_EditorVersion: //p')
+          fail=0
+          [ -n "$package" ] || { echo "::error::No Android applicationIdentifier in ProjectSettings.asset"; fail=1; }
+          [ -n "$version_name" ] || { echo "::error::No bundleVersion in ProjectSettings.asset"; fail=1; }
+          [ -n "$alias" ] || { echo "::error::No AndroidKeyaliasName in ProjectSettings.asset"; fail=1; }
+          case "$keystore" in
+            *Android-Keystore/keystore.keystore*) [ -f Android-Keystore/keystore.keystore ] || { echo "::error::Android-Keystore/keystore.keystore is missing"; fail=1; } ;;
+            *) echo "::error::AndroidKeystoreName must point to Android-Keystore/keystore.keystore, found: $keystore"; fail=1 ;;
+          esac
+          config=$(git ls-files '*PlaySmartConfig.asset' | head -1)
+          if [ -n "$config" ] && grep -q '_isDevelopmentEnvironment: 1' "$config"; then
+            echo "::error::$config has _isDevelopmentEnvironment: 1"; fail=1
+          fi
+          [ "$fail" = 0 ] || exit 1
+          {
+            echo "package=$package"
+            echo "version_name=$version_name"
+            echo "alias=$alias"
+            echo "unity_version=$unity_version"
+          } >> "$GITHUB_OUTPUT"
+          echo "$package $version_name, Unity $unity_version, defines: $defines"
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: ${{ env.PLAY_SCOPE }}
+          access_token_lifetime: 600s
+          create_credentials_file: false
+
+      - name: Next versionCode from Play
+        id: code
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: python3 .release-tools/.github/scripts/play_release.py next-version-code --package "${{ steps.project.outputs.package }}"
+
+  build:
+    name: Build AAB
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.build-timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-android-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Library-android-
+            Library-
+
+      - uses: game-ci/unity-builder@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ needs.prepare.outputs.unity_version }}
+          customImage: unityci/editor:ubuntu-${{ needs.prepare.outputs.unity_version }}-android-3
+          buildName: ${{ needs.prepare.outputs.package }}
+          versioning: None
+          androidExportType: androidAppBundle
+          androidVersionCode: ${{ needs.prepare.outputs.version_code }}
+          androidKeystorePass: ${{ secrets.PLAYSMART_ANDROID_KEYSTORE_PASS }}
+          androidKeyaliasName: ${{ needs.prepare.outputs.alias }}
+          androidKeyaliasPass: ${{ secrets.PLAYSMART_ANDROID_KEYALIAS_PASS }}
+          gitPrivateToken: ${{ secrets.GH_TOKEN }}
+
+      - name: Collect the AAB and the mapping file
+        env:
+          PACKAGE: ${{ needs.prepare.outputs.package }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          aab="build/Android/$PACKAGE.aab"
+          [ -f "$aab" ] || { echo "::error::No AAB at $aab"; ls -la build/Android || true; exit 1; }
+          sudo cp "$aab" release/
+          mapping=$(sudo find Library/Bee -path '*outputs/mapping/release/mapping.txt' 2>/dev/null | head -1 || true)
+          if [ -n "$mapping" ]; then sudo cp "$mapping" release/mapping.txt; else echo "No mapping.txt (minify is off)"; fi
+          sudo chown -R "$(id -u):$(id -g)" release
+          ls -la release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ needs.prepare.outputs.package }}-${{ needs.prepare.outputs.version_code }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Upload to internal testing
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Dolly-PlaySmart/.github
+          ref: main
+          path: .release-tools
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-${{ needs.prepare.outputs.package }}-${{ needs.prepare.outputs.version_code }}
+          path: ${{ runner.temp }}/release
+
+      - name: Release notes
+        env:
+          NOTES: ${{ inputs.release-notes }}
+        run: |
+          if [ -n "$NOTES" ]; then printf '%s' "$NOTES"; else git log -1 --format='%s (%h)'; fi > "$RUNNER_TEMP/notes.txt"
+          cat "$RUNNER_TEMP/notes.txt"
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: ${{ env.PLAY_SCOPE }}
+          access_token_lifetime: 3600s
+          create_credentials_file: false
+
+      - name: Upload and release on the internal track
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PACKAGE: ${{ needs.prepare.outputs.package }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+        run: |
+          python3 .release-tools/.github/scripts/play_release.py upload \
+            --package "$PACKAGE" \
+            --aab "$RUNNER_TEMP/release/$PACKAGE.aab" \
+            --version-code "$VERSION_CODE" \
+            --release-name "$VERSION_NAME ($VERSION_CODE)" \
+            --notes-file "$RUNNER_TEMP/notes.txt" \
+            --mapping "$RUNNER_TEMP/release/mapping.txt"
+          echo "- Commit: \`${GITHUB_SHA::7}\`, artifact \`android-$PACKAGE-$VERSION_CODE\` (30 days)" >> "$GITHUB_STEP_SUMMARY"
