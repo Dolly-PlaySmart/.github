@@ -175,6 +175,22 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" release
           ls -la release
 
+      - name: Check the AAB is signed with the upload key
+        env:
+          PACKAGE: ${{ needs.prepare.outputs.package }}
+          ALIAS: ${{ needs.prepare.outputs.alias }}
+          KS_PASS: ${{ secrets.PLAYSMART_ANDROID_KEYSTORE_PASS }}
+        run: |
+          set -euo pipefail
+          keytool="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
+          signed=$("$keytool" -printcert -jarfile "release/$PACKAGE.aab" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
+          expected=$("$keytool" -list -v -keystore Android-Keystore/keystore.keystore -alias "$ALIAS" -storepass:env KS_PASS | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
+          [ -n "$signed" ] || { echo "::error::The AAB is not signed"; exit 1; }
+          [ -n "$expected" ] || { echo "::error::Cannot read the certificate of alias $ALIAS in the upload key"; exit 1; }
+          echo "AAB signed with $signed"
+          [ "$signed" = "$expected" ] || { echo "::error::The AAB is signed with $signed, the upload key certificate is $expected"; exit 1; }
+          echo "- Signed with the upload key, certificate SHA-256 \`$signed\`" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         with:
           name: android-${{ needs.prepare.outputs.package }}-${{ needs.prepare.outputs.version_code }}
