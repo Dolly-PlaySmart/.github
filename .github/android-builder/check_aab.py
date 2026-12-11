@@ -54,7 +54,10 @@ def main() -> int:
     check("<queries>", queries is not None and len(packages) > 0, f"{len(packages)} packages")
 
     deeplink = False
-    for activity in app.iter("activity") if app is not None else []:
+    # The SDK puts the filter on the launcher activity, or on the launcher activity-alias when the game
+    # launches through one (Mahjong Mania, Riddle Rails).
+    components = [*app.iter("activity"), *app.iter("activity-alias")] if app is not None else []
+    for activity in components:
         for f in activity.findall("intent-filter"):
             actions = {a.get(A + "name") for a in f.findall("action")}
             categories = {c.get(A + "name") for c in f.findall("category")}
