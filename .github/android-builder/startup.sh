@@ -4,6 +4,7 @@
 # Instance metadata: android-run-id, android-apps, android-dry-run, android-tools-ref (default main),
 # android-maintenance ("true" keeps the VM up and runs nothing).
 set -uo pipefail
+export HOME=/root
 md() { curl -sf -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
 
 mountpoint -q /data || mount /data || { echo "android-builder: /data is not mounted"; shutdown -h now; exit 1; }

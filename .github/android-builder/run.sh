@@ -5,6 +5,7 @@
 #   android-dry-run  "true": build and check only, no upload and no commit
 # Everything the run produces goes to gs://steadfast-karma-433913-r9-android-builds/<run id>/.
 set -uo pipefail
+export HOME=/root
 
 RUN_ID=$1
 PROJECT=steadfast-karma-433913-r9
@@ -289,16 +290,18 @@ git config --global user.name "Play Smart Android builder"
 git config --global user.email "ps-android-internal@$PROJECT.iam.gserviceaccount.com"
 trap return_licenses EXIT
 
-if load_secrets; then
-  for entry in $entries; do
-    if [ $(( DEADLINE - $(date +%s) )) -lt "$APP_MIN_TIME" ]; then
-      OUT=$RUN_DIR/${entry%%[@=]*}; mkdir -p "$OUT"; REPO=${entry%%[@=]*}; export REPO
-      write_result skipped "time guard: not enough time left in this run"
-      continue
-    fi
+secrets_ok=true
+load_secrets || secrets_ok=false
+for entry in $entries; do
+  REPO=${entry%%[@=]*}; OUT=$RUN_DIR/$REPO; export REPO
+  if [ "$secrets_ok" != true ]; then
+    mkdir -p "$OUT"; write_result failed "secrets missing in Secret Manager, see run.log"
+  elif [ $(( DEADLINE - $(date +%s) )) -lt "$APP_MIN_TIME" ]; then
+    mkdir -p "$OUT"; write_result skipped "time guard: not enough time left in this run"
+  else
     build_app "$entry"
-  done
-fi
+  fi
+done
 
 return_licenses
 trap - EXIT
