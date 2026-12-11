@@ -81,4 +81,4 @@ echo "The builder powered off after $(( ($(date +%s) - started) / 60 )) min on $
   echo "Could not put $HOME_TYPE back: the VM stays on $used" >&2
 gcloud storage cat "$BUCKET/$run_id/summary.txt" 2> /dev/null ||
   { echo "No summary: see $BUCKET/$run_id/ and the VM serial console." >&2; exit 1; }
-! grep -qE '^(failed|skipped)' <<< "$(gcloud storage cat "$BUCKET/$run_id/summary.txt")'
+! grep -qE '^(failed|skipped)' <<< "$(gcloud storage cat "$BUCKET/$run_id/summary.txt")"
