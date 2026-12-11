@@ -34,7 +34,7 @@ git_auth() { git -c credential.helper= -c 'credential.helper=!f() { echo usernam
 scrub() {
   python3 - "$@" <<'PY'
 import os, sys
-values = [os.environ[k].encode() for k in ("UNITY_EMAIL", "UNITY_PASSWORD", "UNITY_SERIAL", "AB_KS_PASS", "AB_KA_PASS", "GH_TOKEN")
+values = [os.environ[k].encode() for k in ("UNITY_EMAIL", "UNITY_PASSWORD", "UNITY_SERIAL", "AB_KS_PASS", "AB_KA_PASS", "GH_TOKEN", "SLACK_WEBHOOK")
           if len(os.environ.get(k, "")) >= 4]
 for path in sys.argv[1:]:
     if not os.path.isfile(path):
@@ -59,6 +59,9 @@ load_secrets() {
     [ -n "${!var}" ] || missing+=" android-builder-${name%%:*}"
     export "${var?}"
   done
+  SLACK_WEBHOOK=$(secret slack-webhook)
+  export SLACK_WEBHOOK
+  [ -n "$SLACK_WEBHOOK" ] || log "No android-builder-slack-webhook: no notice in #playsmart-builds"
   [ -z "$missing" ] || { log "Missing in Secret Manager:$missing"; return 1; }
 }
 
@@ -125,6 +128,28 @@ keys = ["REPO", "REF", "PACKAGE", "VERSION_NAME", "VERSION_CODE", "COMMIT", "PUS
         "T_SYNC", "T_PREPARE", "T_BUILD", "T_UPLOAD", "T_TOTAL"]
 with open(sys.argv[1], "w") as f:
     json.dump({k.lower(): os.environ.get(k, "") for k in keys}, f, indent=2)
+PY
+  notify "$1" "$2"
+}
+
+# Build notice in #playsmart-builds, in the format of the other build tool. Optional: needs the
+# android-builder-slack-webhook secret (an incoming webhook of that channel). Never on a dry run.
+notify() { # status, message
+  [ -n "${SLACK_WEBHOOK:-}" ] && [ "$DRY_RUN" != true ] && [ "$1" != skipped ] || return 0
+  STATUS=$1 MESSAGE=$2 python3 - "$TOOLS/android-apps.json" <<'PY' || log "Slack notice failed"
+import json, os, sys, urllib.request
+e = os.environ.get
+name = next((a["name"] for a in json.load(open(sys.argv[1]))["apps"] if a["repo"] == e("REPO")), e("REPO"))
+secs = int(e("T_TOTAL") or 0)
+details = (f"Android · AAB   ·   v{e('VERSION_NAME') or '?'} ({e('VERSION_CODE') or '?'})   ·   ⎇ {e('REF') or '?'}"
+           f"   ·   {e('PACKAGE') or e('REPO')}   ·   :stopwatch: {secs // 60}m {secs % 60}s")
+if e("STATUS") == "ok":
+    text = f":white_check_mark: *{name}* — uploaded to Google Play (internal track)\n{details}"
+else:
+    text = f":x: *{name}* — build failed\n{details}\n```{e('MESSAGE')}```"
+req = urllib.request.Request(os.environ["SLACK_WEBHOOK"], data=json.dumps({"text": text}).encode(),
+                             headers={"Content-Type": "application/json"})
+urllib.request.urlopen(req, timeout=20).read()
 PY
 }
 
