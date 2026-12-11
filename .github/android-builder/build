@@ -1,0 +1,60 @@
+#!/bin/bash
+# Builds Play Smart Android apps on the android-builder VM and releases them on the internal track.
+#
+# Usage: .github/android-builder/build [--dry-run] [--no-wait] all | <repo>[@<branch>][=<x.y.z>] ...
+#   <repo>     a repo listed in .github/android-apps.json, e.g. playsmart-knife-king
+#   @<branch>  build this branch instead of the default one (the parent app releases from Release/x.y.z)
+#   =<x.y.z>   version name to set; default: the current one with its last number + 1
+#   --dry-run  build, Force Resolve, Prepare Release and signature check only: no upload, no commit
+#   --no-wait  start the run and return; the summary lands in the bucket
+#
+# Needs gcloud signed in with access to steadfast-karma-433913-r9. The VM powers itself off at the end.
+set -euo pipefail
+PROJECT=steadfast-karma-433913-r9
+ZONE=us-central1-a
+VM=android-builder
+BUCKET=gs://$PROJECT-android-builds
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+dry=false wait=true ref=main
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --dry-run) dry=true ;;
+    --no-wait) wait=false ;;
+    --tools-ref) ref=$2; shift ;;
+    *) echo "Unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ $# -gt 0 ] || { sed -n '4,10p' "$0"; exit 2; }
+
+known=$(python3 -c 'import json, sys; print(" ".join(a["repo"] for a in json.load(open(sys.argv[1]))["apps"]))' "$HERE/../android-apps.json")
+if [ "$*" != all ]; then
+  for entry in "$@"; do
+    repo=${entry%%[@=]*}
+    [[ " $known " == *" $repo "* ]] || { echo "$repo is not in .github/android-apps.json" >&2; exit 2; }
+  done
+fi
+
+status=$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(status)')
+if [ "$status" != TERMINATED ]; then
+  echo "The builder is $status: a run (or maintenance) is going on. Try again once it is TERMINATED." >&2
+  exit 1
+fi
+
+run_id=$(date -u +%Y%m%d-%H%M%S)
+gcloud compute instances add-metadata "$VM" --project "$PROJECT" --zone "$ZONE" \
+  --metadata "^|^android-run-id=$run_id|android-apps=$*|android-dry-run=$dry|android-tools-ref=$ref" > /dev/null
+gcloud compute instances start "$VM" --project "$PROJECT" --zone "$ZONE" --quiet > /dev/null
+echo "Run $run_id started: $*$([ "$dry" = true ] && echo ' (dry run)')"
+echo "Output: $BUCKET/$run_id/"
+$wait || exit 0
+
+started=$(date +%s)
+while [ "$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(status)')" != TERMINATED ]; do
+  sleep 60
+done
+echo "The builder powered off after $(( ($(date +%s) - started) / 60 )) min."
+gcloud storage cat "$BUCKET/$run_id/summary.txt" 2> /dev/null ||
+  { echo "No summary: see $BUCKET/$run_id/ and the VM serial console." >&2; exit 1; }
+! gcloud storage cat "$BUCKET/$run_id/summary.txt" | grep -qE '^(failed|skipped)'
