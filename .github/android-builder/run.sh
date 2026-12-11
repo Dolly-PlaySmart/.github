@@ -526,7 +526,9 @@ for entry in $entries; do
   SLOT_PID[$slot]=$!
   log "$REPO started in slot $slot"
 done
-wait
+# Only the build slots: a bare wait also waits for the heartbeat, which never ends (run 20261211-164843
+# hung after its last app until the heartbeat was killed).
+for pid in "${SLOT_PID[@]}"; do wait "$pid" 2> /dev/null || true; done
 
 return_licenses
 kill $HEARTBEAT 2> /dev/null
