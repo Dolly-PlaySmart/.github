@@ -285,15 +285,17 @@ upload_symbols() { # project dir
       chmod +x "$FIREBASE.tmp" && mv "$FIREBASE.tmp" "$FIREBASE"; }
   ) 9> "$FIREBASE.lock"
   [ -x "$FIREBASE" ] || { SYMBOLS="kept, firebase CLI unavailable"; return 0; }
-  # The CLI reads the libraries themselves: given the zip, it fails with "java command failed".
+  # The CLI wants a folder of .so files (Unity zips them as .so.sym) and calls `java` from PATH, which the
+  # Unity image lacks: without both it fails with "java command failed".
   dir="$OUT/symbols"
   rm -rf "$dir" && python3 -m zipfile -e "$zip" "$dir" ||
     { rm -rf "$dir"; SYMBOLS="kept, $(basename "$zip") could not be unzipped"; return 0; }
+  find "$dir" -name '*.so.sym' -exec sh -c 'for f; do mv "$f" "${f%.sym}"; done' _ {} +
   SYMBOLS="kept, Crashlytics upload failed (symbols.log)"
   for wait in 0 20 60; do
     sleep "$wait"
-    if docker exec -e "JAVA_HOME=$JDK" "$CONTAINER" "$FIREBASE" crashlytics:symbols:upload --non-interactive \
-        --app="$app_id" "$dir" > "$OUT/symbols.log" 2>&1; then
+    if docker exec -e "JAVA_HOME=$JDK" "$CONTAINER" bash -c 'PATH="$JAVA_HOME/bin:$PATH" exec "$@"' _ \
+        "$FIREBASE" crashlytics:symbols:upload --non-interactive --app="$app_id" "$dir" > "$OUT/symbols.log" 2>&1; then
       SYMBOLS="uploaded to Crashlytics"; break
     fi
     grep -qiE '(^|[^0-9])5[0-9]{2}([^0-9]|$)|ECONNRESET|ETIMEDOUT|socket hang up|timed out|unavailable' "$OUT/symbols.log" || break
