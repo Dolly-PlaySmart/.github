@@ -110,17 +110,32 @@ public static class AndroidBuilderBatch
             string ksPass = Environment.GetEnvironmentVariable("AB_KS_PASS");
             string kaPass = Environment.GetEnvironmentVariable("AB_KA_PASS");
             if (string.IsNullOrEmpty(ksPass) || string.IsNullOrEmpty(kaPass)) { Fail(6, "keystore passwords are not set"); return; }
+            // Everything that makes a build a release build is set here, whatever the project was last saved with.
+            var android = NamedBuildTarget.Android;
+            Il2CppCompilerConfiguration il2cppWas = PlayerSettings.GetIl2CppCompilerConfiguration(android);
             EditorUserBuildSettings.buildAppBundle = true;
             EditorUserBuildSettings.development = false;
+            EditorUserBuildSettings.allowDebugging = false;
+            EditorUserBuildSettings.connectProfiler = false;
+            EditorUserBuildSettings.buildWithDeepProfilingSupport = false;
+            EditorUserBuildSettings.waitForManagedDebugger = false;
             EditorUserBuildSettings.exportAsGoogleAndroidProject = false;
+            PlayerSettings.SetScriptingBackend(android, ScriptingImplementation.IL2CPP);
+            PlayerSettings.SetIl2CppCompilerConfiguration(android, Il2CppCompilerConfiguration.Release);
+            PlayerSettings.Android.targetArchitectures |= AndroidArchitecture.ARM64;
             PlayerSettings.Android.useCustomKeystore = true;
             PlayerSettings.Android.keystorePass = ksPass;
             PlayerSettings.Android.keyaliasPass = kaPass;
+            string pinning = ForcePinningOn();
+            string symbols = SetDebugSymbols();
 
-            string app = PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.Android);
+            string app = PlayerSettings.GetApplicationIdentifier(android);
             string[] scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
             string path = Path.Combine(OutDir(), app + ".aab");
-            Debug.Log($"{Tag}building {app} {PlayerSettings.bundleVersion} ({PlayerSettings.Android.bundleVersionCode}) scenes={scenes.Length} defines={PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android)}");
+            Debug.Log($"{Tag}CONFIG development={EditorUserBuildSettings.development} backend={PlayerSettings.GetScriptingBackend(android)} " +
+                      $"il2cpp={PlayerSettings.GetIl2CppCompilerConfiguration(android)} il2cppWas={il2cppWas} " +
+                      $"archs={PlayerSettings.Android.targetArchitectures.ToString().Replace(" ", "")} keystore=custom pinning={pinning} symbols={symbols}");
+            Debug.Log($"{Tag}building {app} {PlayerSettings.bundleVersion} ({PlayerSettings.Android.bundleVersionCode}) scenes={scenes.Length} defines={PlayerSettings.GetScriptingDefineSymbols(android)}");
             BuildReport report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
             {
                 scenes = scenes,
@@ -136,5 +151,30 @@ public static class AndroidBuilderBatch
         {
             Fail(6, e.ToString());
         }
+    }
+
+    // "PlaySmart > Disable Certificate Pinning" is an EditorPrefs switch of the SDK: it is forced off here.
+    private static string ForcePinningOn()
+    {
+        Type toggle = Find("PlaySmartCertPinningToggle");
+        if (toggle == null) return "no-sdk-toggle";
+        FieldInfo key = toggle.GetField("PrefKey", Any);
+        if (key != null) EditorPrefs.SetBool((string)key.GetValue(null), false);
+        bool disabled = (bool)toggle.GetProperty("PinningDisabled", Any).GetValue(null);
+        if (disabled) throw new BuildFailedException("certificate pinning is disabled (PlaySmart > Disable Certificate Pinning)");
+        return "on";
+    }
+
+    // Public symbol table, zipped next to the AAB for Crashlytics and included in the bundle for Play.
+    private static string SetDebugSymbols()
+    {
+        Type symbols = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a => { try { return a.GetTypes(); } catch { return Type.EmptyTypes; } })
+            .FirstOrDefault(t => t.Name == "DebugSymbols" && t.DeclaringType != null && t.DeclaringType.FullName == "UnityEditor.Android.UserBuildSettings");
+        PropertyInfo level = symbols?.GetProperty("level", Any);
+        PropertyInfo format = symbols?.GetProperty("format", Any);
+        if (level == null || format == null) { Debug.LogWarning(Tag + "debug symbols API not found: no symbols"); return "unavailable"; }
+        level.SetValue(null, Enum.Parse(level.PropertyType, "SymbolTable"));
+        format.SetValue(null, Enum.Parse(format.PropertyType, "Zip, IncludeInBundle"));
+        return $"{level.GetValue(null)}/{format.GetValue(null).ToString().Replace(" ", "")}";
     }
 }

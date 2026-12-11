@@ -12,7 +12,10 @@ PROJECT=steadfast-karma-433913-r9
 BUCKET=gs://$PROJECT-android-builds
 ORG=Dolly-PlaySmart
 PLAY_SCOPE=https://www.googleapis.com/auth/androidpublisher
-KEYTOOL=/opt/unity/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK/bin/keytool
+JDK=/opt/unity/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK
+KEYTOOL=$JDK/bin/keytool
+BUNDLETOOL="/opt/unity/Editor/Data/PlaybackEngines/AndroidPlayer/Tools/bundletool-all-*.jar"
+FIREBASE=/data/firebase/firebase
 TOOLS=$(cd "$(dirname "$0")/.." && pwd)
 RUN_DIR=/data/out/$RUN_ID
 UNITY_TIMEOUT=120m
@@ -34,7 +37,7 @@ git_auth() { git -c credential.helper= -c 'credential.helper=!f() { echo usernam
 scrub() {
   python3 - "$@" <<'PY'
 import os, sys
-values = [os.environ[k].encode() for k in ("UNITY_EMAIL", "UNITY_PASSWORD", "UNITY_SERIAL", "AB_KS_PASS", "AB_KA_PASS", "GH_TOKEN", "SLACK_WEBHOOK")
+values = [os.environ[k].encode() for k in ("UNITY_EMAIL", "UNITY_PASSWORD", "UNITY_SERIAL", "AB_KS_PASS", "AB_KA_PASS", "GH_TOKEN", "SLACK_WEBHOOK", "ALMEDIA_KEY")
           if len(os.environ.get(k, "")) >= 4]
 for path in sys.argv[1:]:
     if not os.path.isfile(path):
@@ -53,14 +56,16 @@ PY
 load_secrets() {
   local name var missing=""
   for name in unity-email:UNITY_EMAIL unity-password:UNITY_PASSWORD unity-serial:UNITY_SERIAL \
-              keystore-pass:AB_KS_PASS keyalias-pass:AB_KA_PASS github-token:GH_TOKEN; do
+              keystore-pass:AB_KS_PASS github-token:GH_TOKEN; do
     var=${name#*:}
     printf -v "$var" '%s' "$(secret "${name%%:*}")"
     [ -n "${!var}" ] || missing+=" android-builder-${name%%:*}"
     export "${var?}"
   done
+  # The upload keystore is PKCS12: the keystore password also opens the key, so there is no alias password.
+  AB_KA_PASS=$AB_KS_PASS
   SLACK_WEBHOOK=$(secret slack-webhook)
-  export SLACK_WEBHOOK
+  export AB_KA_PASS SLACK_WEBHOOK
   [ -n "$SLACK_WEBHOOK" ] || log "No android-builder-slack-webhook: no notice in #playsmart-builds"
   [ -z "$missing" ] || { log "Missing in Secret Manager:$missing"; return 1; }
 }
@@ -125,7 +130,7 @@ write_result() { # status, message
   STATUS=$1 MESSAGE=$2 python3 - "$OUT/result.json" <<'PY'
 import json, os, sys
 keys = ["REPO", "REF", "PACKAGE", "VERSION_NAME", "VERSION_CODE", "COMMIT", "PUSHED", "STATUS", "MESSAGE",
-        "T_SYNC", "T_PREPARE", "T_BUILD", "T_UPLOAD", "T_TOTAL"]
+        "SDKS", "CONFIG", "SIGNATURE", "SYMBOLS", "T_SYNC", "T_PREPARE", "T_BUILD", "T_UPLOAD", "T_TOTAL"]
 with open(sys.argv[1], "w") as f:
     json.dump({k.lower(): os.environ.get(k, "") for k in keys}, f, indent=2)
 PY
@@ -143,10 +148,16 @@ name = next((a["name"] for a in json.load(open(sys.argv[1]))["apps"] if a["repo"
 secs = int(e("T_TOTAL") or 0)
 details = (f"Android · AAB   ·   v{e('VERSION_NAME') or '?'} ({e('VERSION_CODE') or '?'})   ·   ⎇ {e('REF') or '?'}"
            f"   ·   {e('PACKAGE') or e('REPO')}   ·   :stopwatch: {secs // 60}m {secs % 60}s")
+config = "   ·   ".join(x for x in [e("CONFIG"), f"upload key {e('SIGNATURE')}" if e("SIGNATURE") else "",
+                                   e("SDKS"), f"symbols: {e('SYMBOLS')}" if e("SYMBOLS") else ""] if x)
 if e("STATUS") == "ok":
     text = f":white_check_mark: *{name}* — uploaded to Google Play (internal track)\n{details}"
 else:
-    text = f":x: *{name}* — build failed\n{details}\n```{e('MESSAGE')}```"
+    text = f":x: *{name}* — build failed\n{details}"
+if config:
+    text += f"\n{config}"
+if e("STATUS") != "ok":
+    text += f"\n```{e('MESSAGE')}```"
 req = urllib.request.Request(os.environ["SLACK_WEBHOOK"], data=json.dumps({"text": text}).encode(),
                              headers={"Content-Type": "application/json"})
 urllib.request.urlopen(req, timeout=20).read()
@@ -155,13 +166,76 @@ PY
 
 free_gb() { df -BG --output=avail /data | tail -1 | tr -dc 0-9; }
 
+# Moves the Play Smart SDK and extension SDK to their latest release tag in Packages/manifest.json.
+bump_sdks() { # project dir
+  local manifest=$1/Packages/manifest.json pair pkg repo current latest
+  SDKS=""
+  for pair in gg.dolly.playsmart.sdk:playsmart-sdk gg.dolly.playsmart.extension.sdk:playsmart-extension-sdk; do
+    pkg=${pair%%:*} repo=${pair#*:}
+    current=$(grep -o "\"$pkg\": *\"https://github.com/$ORG/$repo.git#v[0-9.]*\"" "$manifest" | sed 's/.*#v//; s/"$//')
+    [ -n "$current" ] || { SDKS+="${SDKS:+, }$repo not pinned to a tag"; continue; }
+    latest=$(git_auth ls-remote --tags --refs "https://github.com/$ORG/$repo.git" |
+      sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1)
+    [ -n "$latest" ] || { log "cannot list the $repo tags"; return 1; }
+    latest=$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)
+    if [ "$latest" != "$current" ]; then
+      perl -pi -e "s{(\"\Q$pkg\E\": *\"https://github.com/\Q$ORG/$repo\E\.git#v)[0-9.]+\"}{\${1}$latest\"}" "$manifest"
+      SDKS+="${SDKS:+, }$repo $current -> $latest"
+    else
+      SDKS+="${SDKS:+, }$repo $current"
+    fi
+  done
+}
+
+# The Almedia (Freecash) Android key is never committed: it comes from Secret Manager at build time.
+set_almedia_key() { # project dir
+  local asset=$1/Assets/Almedia/Resources/AlmediaSettings.asset
+  [ -f "$asset" ] && grep -qE $'^  _androidIntegrationKey: *\r?$' "$asset" || return 0
+  ALMEDIA_KEY=$(secret "almedia-key-$REPO"); export ALMEDIA_KEY
+  [[ $ALMEDIA_KEY =~ ^[A-Za-z0-9]{16,64}$ ]] || { log "android-builder-almedia-key-$REPO is missing or malformed"; return 1; }
+  perl -pi -e 's/^(  _androidIntegrationKey:)[^\r\n]*/$1 $ENV{ALMEDIA_KEY}/' "$asset"
+  log "$REPO Almedia Android key set from Secret Manager"
+}
+
+# Signs a throwaway jar with the upload key before Unity runs, so a wrong password fails in seconds.
+check_upload_key() { # keystore, alias
+  docker exec -e AB_KS_PASS "$CONTAINER" bash -c 'd=$(mktemp -d) && cd "$d" && echo x > a.txt && "$2/bin/jar" cf t.jar a.txt &&
+    "$2/bin/jarsigner" -keystore "$0" -storepass:env AB_KS_PASS -keypass:env AB_KS_PASS t.jar "$1" > /dev/null 2>&1
+    r=$?; rm -rf "$d"; exit $r' "$1" "$2" "$JDK"
+}
+
+# Native symbols to Crashlytics, with two retries on a network or server error. Never fails the build:
+# the .symbols.zip stays in the run folder in the bucket.
+upload_symbols() { # project dir
+  local zip app_id wait
+  zip=$(ls "$OUT"/*.symbols.zip 2> /dev/null | head -1)
+  [ -n "$zip" ] || { SYMBOLS="none produced"; return 0; }
+  app_id=$(python3 -c 'import json, sys; print(next(c["client_info"]["mobilesdk_app_id"] for c in json.load(open(sys.argv[1]))["client"]
+    if c["client_info"]["android_client_info"]["package_name"] == sys.argv[2]))' "$1/Assets/google-services.json" "$PACKAGE" 2> /dev/null)
+  [ -n "$app_id" ] || { SYMBOLS="kept, no Firebase app for $PACKAGE"; return 0; }
+  if [ ! -x "$FIREBASE" ]; then
+    mkdir -p "$(dirname "$FIREBASE")"
+    curl -sfL -o "$FIREBASE.tmp" https://firebase.tools/bin/linux/latest && chmod +x "$FIREBASE.tmp" && mv "$FIREBASE.tmp" "$FIREBASE" ||
+      { SYMBOLS="kept, firebase CLI unavailable"; return 0; }
+  fi
+  for wait in 0 20 60; do
+    sleep "$wait"
+    if docker exec -e "JAVA_HOME=$JDK" "$CONTAINER" "$FIREBASE" crashlytics:symbols:upload --non-interactive \
+        --app="$app_id" "$zip" > "$OUT/symbols.log" 2>&1; then
+      SYMBOLS="uploaded to Crashlytics"; return 0
+    fi
+    grep -qiE '(^|[^0-9])5[0-9]{2}([^0-9]|$)|ECONNRESET|ETIMEDOUT|socket hang up|timed out|unavailable' "$OUT/symbols.log" || break
+  done
+  SYMBOLS="kept, Crashlytics upload failed (symbols.log)"
+}
+
 build_app() {
-  local entry=$1 started t dir ps expected unity_version alias keystore current config play mapping signed expected_sha
+  local entry=$1 started t dir ps expected unity_version alias keystore current config play mapping signed expected_sha cfg
   REPO=${entry%%[@=]*} REF="" VERSION_OVERRIDE="" PACKAGE="" VERSION_NAME="" VERSION_CODE="" COMMIT="" PUSHED=""
-  T_SYNC="" T_PREPARE="" T_BUILD="" T_UPLOAD="" T_TOTAL=""
+  T_SYNC="" T_PREPARE="" T_BUILD="" T_UPLOAD="" T_TOTAL="" SDKS="" CONFIG="" SIGNATURE="" SYMBOLS="" ALMEDIA_KEY=""
   [[ $entry == *@* ]] && { REF=${entry#*@}; REF=${REF%%=*}; }
   [[ $entry == *=* ]] && VERSION_OVERRIDE=${entry#*=}
-  export REPO REF PACKAGE VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL
+  export REPO REF PACKAGE VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL SDKS CONFIG SIGNATURE SYMBOLS
   OUT=$RUN_DIR/$REPO
   mkdir -p "$OUT"
   dir=/data/repos/$REPO
@@ -212,12 +286,17 @@ build_app() {
   [[ $VERSION_NAME =~ ^[0-9]+(\.[0-9]+)*$ ]] || { fail "bad version name '$VERSION_NAME'"; return 1; }
   perl -pi -e "s/^(  bundleVersion: )[^\r\n]*/\${1}$VERSION_NAME/; s/^(  AndroidBundleVersionCode: )[^\r\n]*/\${1}$VERSION_CODE/" "$ps"
   log "$REPO $COMMIT ($REF): $PACKAGE $current -> $VERSION_NAME ($VERSION_CODE), Unity $unity_version"
+  bump_sdks "$dir" || { fail "cannot read the SDK release tags"; return 1; }
+  log "$REPO SDKs: $SDKS"
+  set_almedia_key "$dir" || { fail "AlmediaSettings.asset has no Android key and android-builder-almedia-key-$REPO is missing"; return 1; }
 
   mkdir -p "$dir/Assets/ZzAndroidBuilder/Editor"
   cp "$TOOLS/android-builder/AndroidBuilderBatch.cs" "$dir/Assets/ZzAndroidBuilder/Editor/"
   grep -qxF '/Assets/ZzAndroidBuilder*' "$dir/.git/info/exclude" || echo '/Assets/ZzAndroidBuilder*' >> "$dir/.git/info/exclude"
 
   unity_container "$unity_version" || { fail "Unity $unity_version could not be activated"; return 1; }
+  check_upload_key "$dir/Android-Keystore/keystore.keystore" "$alias" ||
+    { fail "android-builder-keystore-pass does not open the $alias key of Android-Keystore/keystore.keystore"; return 1; }
 
   t=$(date +%s)
   unity "$dir" Prepare "$OUT/unity-prepare.log"
@@ -230,12 +309,30 @@ build_app() {
   [ -f "$OUT/$PACKAGE.aab" ] || { fail "build failed, see unity-build.log"; return 1; }
   T_BUILD=$(( $(date +%s) - t ))
 
+  # Release checks: what Unity was told (CONFIG line), what the SDK gate saw, then the AAB itself.
+  cfg=$(grep -o '\[AndroidBuilder\] CONFIG .*' "$OUT/unity-build.log" | head -1)
+  for want in development=False backend=IL2CPP il2cpp=Release pinning=on; do
+    [[ " $cfg " == *" $want "* ]] || { fail "not a release build: no $want in '$cfg'"; return 1; }
+  done
+  [[ $cfg == *" archs="*ARM64* ]] || { fail "no ARM64 in '$cfg'"; return 1; }
+  [[ $cfg == *" il2cppWas=Release "* ]] || log "$REPO IL2CPP was '$(sed -n 's/.* il2cppWas=\([^ ]*\).*/\1/p' <<< "$cfg")' in the project, built as Release"
+  CONFIG="IL2CPP Release, $(sed -n 's/.* archs=\([^ ]*\).*/\1/p' <<< "$cfg")"
+  grep -q '\[Obfuscation\] Metadata gate passed' "$OUT/unity-build.log" || { fail "the SDK metadata gate did not pass, see unity-build.log"; return 1; }
+  docker exec "$CONTAINER" bash -c "$JDK/bin/java -jar $BUNDLETOOL dump manifest --bundle \"\$0\"" "$OUT/$PACKAGE.aab" \
+    > "$OUT/AndroidManifest.xml" 2> "$OUT/bundletool.log" || { fail "bundletool cannot read the AAB, see bundletool.log"; return 1; }
+  python3 "$TOOLS/android-builder/check_aab.py" --aab "$OUT/$PACKAGE.aab" --manifest "$OUT/AndroidManifest.xml" \
+    --package "$PACKAGE" --version-name "$VERSION_NAME" --version-code "$VERSION_CODE" > "$OUT/checks.txt" 2>&1 ||
+    { fail "release checks failed: $(grep FAIL "$OUT/checks.txt" | sed 's/^FAIL //' | paste -sd ';' -)"; return 1; }
+
   signed=$(docker exec "$CONTAINER" "$KEYTOOL" -printcert -jarfile "$OUT/$PACKAGE.aab" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
   expected_sha=$(docker exec -e AB_KS_PASS "$CONTAINER" "$KEYTOOL" -list -v -keystore "$dir/Android-Keystore/keystore.keystore" \
     -alias "$alias" -storepass:env AB_KS_PASS | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
   [ -n "$signed" ] && [ "$signed" = "$expected_sha" ] ||
     { fail "the AAB is signed with '$signed', the upload key certificate is '$expected_sha'"; return 1; }
-  log "$REPO signed with the upload key ${signed:0:11}...${signed: -5}"
+  SIGNATURE="${signed:0:11}...${signed: -5}"
+  log "$REPO signed with the upload key $SIGNATURE, $CONFIG, checks: $(grep -c '^ok' "$OUT/checks.txt") ok"
+  upload_symbols "$dir"
+  log "$REPO symbols: $SYMBOLS"
   mapping=$(find "$dir/Library/Bee" -path '*outputs/mapping/release/mapping.txt' 2>/dev/null | head -1)
   [ -z "$mapping" ] || cp "$mapping" "$OUT/mapping.txt"
 
@@ -266,7 +363,7 @@ build_app() {
 commit_and_push() {
   local dir=$1 path branch name
   rm -rf "$dir/Assets/ZzAndroidBuilder" "$dir/Assets/ZzAndroidBuilder.meta"
-  git -C "$dir" add -- ProjectSettings/ProjectSettings.asset
+  git -C "$dir" add -- ProjectSettings/ProjectSettings.asset Packages/manifest.json
   for path in ProjectSettings/AndroidResolverDependencies.xml Assets/Plugins/Android Packages/packages-lock.json; do
     [ -e "$dir/$path" ] && git -C "$dir" add -A -- "$path"
   done
@@ -297,6 +394,10 @@ for path in sorted(glob.glob(os.path.join(run_dir, "*", "result.json"))):
     m = lambda k: f"{int(r[k]) / 60:.1f}" if r.get(k) else "-"
     line = f"{r['status']:6} {r['repo']}: {r['package']} {r['version_name']} ({r['version_code']}) from {r['ref']}@{r['commit']}"
     line += f", sync {m('t_sync')} + prepare {m('t_prepare')} + build {m('t_build')} + upload {m('t_upload')} = {m('t_total')} min"
+    if r.get("config"):
+        line += f", {r['config']}, key {r['signature']}, symbols {r['symbols']}"
+    if r.get("sdks"):
+        line += f", {r['sdks']}"
     if r.get("pushed"):
         line += f", commit: {r['pushed']}"
     if r.get("message"):

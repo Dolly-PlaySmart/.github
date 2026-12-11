@@ -2,7 +2,8 @@
 # Stores the android-builder secrets in Secret Manager (project steadfast-karma-433913-r9).
 # Run it yourself in a terminal with gcloud signed in. Every value is read without echo and piped
 # straight to gcloud: nothing is written to disk or shown. An empty answer keeps the current value.
-# The keystore password is checked against the upload key before it is stored.
+# The keystore password is checked against the upload key before it is stored. There is no separate
+# key alias password: the keystore is PKCS12, so the builder uses the keystore password for the key.
 set -euo pipefail
 P=steadfast-karma-433913-r9
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -25,17 +26,14 @@ if [ -n "$PS_KS_PASS" ]; then
   export PS_KS_PASS
   "$KEYTOOL" -list -keystore "$KS" -alias smartplay -storepass:env PS_KS_PASS > /dev/null 2>&1 ||
     { echo "Wrong keystore password: nothing stored." >&2; exit 1; }
-  read -rsp "Key alias password (Enter if the same, which is the case for smartplay): " PS_KA_PASS; echo
-  PS_KA_PASS=${PS_KA_PASS:-$PS_KS_PASS}
-  export PS_KA_PASS
-  # Signing a throwaway zip is the only check that reads the private key: keytool ignores -keypass on PKCS12.
+  # The upload keystore is PKCS12: one password opens the store and the key. Signing a throwaway zip
+  # is the check that reads the private key (keytool ignores -keypass on PKCS12).
   TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
   (cd "$TMP" && echo x > a.txt && zip -q t.zip a.txt)
-  "$(dirname "$KEYTOOL")/jarsigner" -keystore "$KS" -storepass:env PS_KS_PASS -keypass:env PS_KA_PASS "$TMP/t.zip" smartplay > /dev/null 2>&1 ||
-    { echo "Wrong key alias password: nothing stored." >&2; exit 1; }
+  "$(dirname "$KEYTOOL")/jarsigner" -keystore "$KS" -storepass:env PS_KS_PASS -keypass:env PS_KS_PASS "$TMP/t.zip" smartplay > "$TMP/err" 2>&1 ||
+    { echo "The keystore password does not open the smartplay key: nothing stored." >&2; grep -i error "$TMP/err" >&2; exit 1; }
   store keystore-pass "$PS_KS_PASS"
-  store keyalias-pass "$PS_KA_PASS"
-  unset PS_KS_PASS PS_KA_PASS
+  unset PS_KS_PASS
 fi
 
 ask unity-email "Unity account email (the CI one, no 2FA)"
@@ -43,4 +41,5 @@ ask unity-password "Unity account password"
 ask unity-serial "Unity Pro serial"
 ask github-token "GitHub token, Dolly-PlaySmart repos, Contents read and write"
 ask slack-webhook "Incoming webhook URL of #playsmart-builds"
+ask almedia-key-playsmart-knife-king "Knife King Almedia (Freecash) Android integration key"
 echo "Done."
