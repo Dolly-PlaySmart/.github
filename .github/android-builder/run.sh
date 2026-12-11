@@ -138,6 +138,9 @@ unity() { # project dir, method, log file, extra env names
   # Slot 1 keeps the historical Gradle home; other slots get their own, so one build stopping its
   # Gradle daemon never kills another build's.
   [ "${SLOT:-1}" = 1 ] || envs+=(-e "GRADLE_USER_HOME=/root/.gradle/slot$SLOT")
+  # Same for the Package Manager cache: two slots downloading one package into the shared cache
+  # collide (ENOENT under /root/.cache/Unity/upm, run 20261211-164843).
+  [ "${SLOT:-1}" = 1 ] || envs+=(-e "UPM_CACHE_ROOT=/root/.cache/Unity/upm-slot$SLOT")
   for name in "$@"; do envs+=(-e "$name"); done
   docker exec "${envs[@]}" "$CONTAINER" timeout --kill-after=2m "$UNITY_TIMEOUT" \
     unity-editor -quit -nographics -projectPath "$dir" -buildTarget Android \
@@ -200,7 +203,7 @@ PY
 # The first builder or compiler error of a Unity log, cut to 300 characters.
 unity_error() {
   local line
-  line=$(grep -m1 -oE '\[AndroidBuilder\] FAIL.*|error CS[0-9]+:.*|BuildFailedException.*|Exception: .*' "$1" 2> /dev/null | head -1)
+  line=$(grep -m1 -oE '\[AndroidBuilder\] FAIL.*|error CS[0-9]+:.*|BuildFailedException.*|Exception: .*|[A-Za-z0-9.@-]+: ENOENT.*' "$1" 2> /dev/null | head -1)
   echo "${line:0:300}"
 }
 
