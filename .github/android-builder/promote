@@ -1,0 +1,104 @@
+#!/bin/bash
+# Promotes a release of the internal testing track to production through the Play Developer API.
+# It runs as ps-android-production in the Cloud Run job android-promote: the build VM cannot promote.
+# Dry run unless --confirm: Google validates the change, nothing is sent.
+#
+# Usage: .github/android-builder/promote <repo|package> <versionCode> [--rollout <percent>] [--go "<who gave the go>"] [--confirm]
+#        .github/android-builder/promote --status <repo|package>
+#        .github/android-builder/promote --deploy
+#   <versionCode>  the internal release to promote (the same bundle goes to production, no rebuild)
+#   --rollout      percentage of users, default 100
+#   --go           who gave the go for this release, e.g. "Ayrton in chat 2026-12-11"; needed with --confirm
+#   --confirm      send the release to Google review. Only with an explicit go for this release from Ayrton
+#                  or Kevin: never promote on your own.
+#   --status       print the internal and production releases of the app
+#   --deploy       build the image from this checkout and update the job
+#
+# Release notes are copied from the current production release. Every run logs one JSON line
+# (event android_promote) in Cloud Logging, and Cloud Audit Logs keep who executed the job with which args.
+set -euo pipefail
+PROJECT=steadfast-karma-433913-r9
+REGION=us-central1
+JOB=android-promote
+SA=ps-android-production@$PROJECT.iam.gserviceaccount.com
+HERE=$(cd "$(dirname "$0")" && pwd)
+APPS=$HERE/../android-apps.json
+
+usage() { sed -n '6,16p' "$0"; exit 2; }
+
+package_of() { # repo or package -> package
+  python3 -c '
+import json, sys
+apps = json.load(open(sys.argv[1]))["apps"]
+hit = [a["package"] for a in apps if sys.argv[2] in (a["repo"], a["package"])]
+print(hit[0] if hit else "")' "$APPS" "$1"
+}
+
+deploy() {
+  local ctx tag image
+  ctx=$(mktemp -d)
+  trap 'rm -rf "${ctx:?}"' RETURN
+  cp "$HERE/promote-job/Dockerfile" "$HERE/promote-job/cloudbuild.yaml" "$HERE/../scripts/play_release.py" "$ctx/"
+  tag=$(git -C "$HERE" rev-parse --short HEAD)$(git -C "$HERE" diff --quiet HEAD -- . ../scripts || echo -dirty)
+  image=$REGION-docker.pkg.dev/$PROJECT/playsmart/$JOB:$tag
+  gcloud builds submit "$ctx" --project "$PROJECT" --region "$REGION" --config "$ctx/cloudbuild.yaml" \
+    --substitutions "_IMAGE=$image" --quiet > /dev/null
+  gcloud run jobs deploy "$JOB" --project "$PROJECT" --region "$REGION" --image "$image" \
+    --service-account "$SA" --tasks 1 --max-retries 0 --task-timeout 600s --cpu 1 --memory 512Mi \
+    --labels app=android-builder --quiet > /dev/null
+  echo "Job $JOB now runs $image as $SA"
+}
+
+execute() { # args joined with |
+  local execution
+  execution=$(gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait \
+    --args "^|^$1" --format 'value(metadata.name)' 2> /dev/null) || true
+  [ -n "$execution" ] || execution=$(gcloud run jobs executions list --job "$JOB" --project "$PROJECT" \
+    --region "$REGION" --limit 1 --format 'value(metadata.name)')
+  local filter="resource.type=\"cloud_run_job\" AND labels.\"run.googleapis.com/execution_name\"=\"$execution\""
+  local out="" tries=0
+  while [ -z "$out" ] && [ $tries -lt 12 ]; do
+    sleep 5; tries=$((tries + 1))
+    out=$(gcloud logging read "$filter" --project "$PROJECT" --order asc --freshness 1h \
+      --format 'value(textPayload,jsonPayload)' 2> /dev/null | sed '/^[[:space:]]*$/d')
+  done
+  echo "Execution $execution"
+  echo "${out:-No log yet: gcloud logging read '$filter' --project $PROJECT}"
+  local state
+  state=$(gcloud run jobs executions describe "$execution" --project "$PROJECT" --region "$REGION" \
+    --format 'value(status.succeededCount)')
+  [ "$state" = 1 ]
+}
+
+case ${1:-} in
+  --deploy) deploy; exit ;;
+  --status)
+    pkg=$(package_of "${2:-}"); [ -n "$pkg" ] || usage
+    execute "status|--package|$pkg"; exit ;;
+  ""|-h|--help) usage ;;
+esac
+
+pkg=$(package_of "$1"); [ -n "$pkg" ] || { echo "$1 is not in .github/android-apps.json" >&2; exit 2; }
+vc=${2:-}; [[ $vc =~ ^[0-9]+$ ]] || usage
+shift 2
+rollout=100 go="" confirm=false
+while [ $# -gt 0 ]; do
+  case $1 in
+    --rollout) rollout=$2; shift ;;
+    --go) go=$2; shift ;;
+    --confirm) confirm=true ;;
+    *) usage ;;
+  esac
+  shift
+done
+python3 -c 'import sys; r = float(sys.argv[1]); sys.exit(0 if 0 < r <= 100 else 1)' "$rollout" 2> /dev/null ||
+  { echo "--rollout must be in ]0, 100]" >&2; exit 2; }
+[[ $go != *"|"* ]] || { echo "--go cannot contain |" >&2; exit 2; }
+if $confirm && [ -z "${go// }" ]; then echo "--confirm needs --go: who gave the go for this release" >&2; exit 2; fi
+by=$(gcloud config get-value account 2> /dev/null)
+args="promote|--package|$pkg|--version-code|$vc|--rollout|$rollout|--notes-mode|copy-production"
+[ -z "$by" ] || args+="|--requested-by|$by"
+[ -z "${go// }" ] || args+="|--go|$go"
+if $confirm; then args+="|--confirm"; fi
+echo "$pkg $vc to production at $rollout %$($confirm && echo ', CONFIRMED' || echo ', dry run')"
+execute "$args"

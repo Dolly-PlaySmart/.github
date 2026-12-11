@@ -1,0 +1,88 @@
+#!/bin/bash
+# Builds Play Smart Android apps on the android-builder VM and releases them on the internal track.
+#
+# Usage: .github/android-builder/build [--dry-run] [--no-wait] [--workers <n>] all | <repo>[@<branch>][=<x.y.z>] ...
+#   <repo>     a repo listed in .github/android-apps.json, e.g. playsmart-knife-king
+#   @<branch>  build this branch instead of the default one (the parent app releases from Release/x.y.z)
+#   =<x.y.z>   version name to set; default: the current one with its last number + 1
+#   --dry-run  build, Force Resolve, Prepare Release and signature check only: no upload, no commit
+#   --no-wait  start the run and return; the summary lands in the bucket
+#   --workers  apps built at the same time, 1 to 4: default 1 for one app, 4 otherwise. Each build gets
+#              8 vCPU and 32 GB (1 -> 8 vCPU, 2 -> 16, 3-4 -> 32): the cost per app stays about the same,
+#              the batch ends sooner.
+#
+# Needs gcloud signed in with access to steadfast-karma-433913-r9. The VM powers itself off at the end.
+set -euo pipefail
+PROJECT=steadfast-karma-433913-r9
+ZONE=us-central1-a
+VM=android-builder
+BUCKET=gs://$PROJECT-android-builds
+HOME_TYPE=t2d-standard-8   # the type the VM rests on between runs
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+dry=false wait=true ref=main workers=""
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --dry-run) dry=true ;;
+    --no-wait) wait=false ;;
+    --tools-ref) ref=$2; shift ;;
+    --workers) workers=$2; shift ;;
+    *) echo "Unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ $# -gt 0 ] || { sed -n '4,13p' "$0"; exit 2; }
+if [ -z "$workers" ]; then if [ $# = 1 ] && [ "$1" != all ]; then workers=1; else workers=4; fi; fi
+[[ $workers =~ ^[1-4]$ ]] || { echo "--workers must be 1 to 4" >&2; exit 2; }
+case $workers in 1) size=8 ;; 2) size=16 ;; *) size=32 ;; esac
+PREFERRED_TYPE=t2d-standard-$size
+FALLBACK_TYPES="n2d-standard-$size c2d-standard-$size n2-standard-$size"
+
+known=$(python3 -c 'import json, sys; print(" ".join(a["repo"] for a in json.load(open(sys.argv[1]))["apps"]))' "$HERE/../android-apps.json")
+if [ "$*" != all ]; then
+  for entry in "$@"; do
+    repo=${entry%%[@=]*}
+    [[ " $known " == *" $repo "* ]] || { echo "$repo is not in .github/android-apps.json" >&2; exit 2; }
+  done
+fi
+
+status=$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(status)')
+if [ "$status" != TERMINATED ]; then
+  echo "The builder is $status: a run (or maintenance) is going on. Try again once it is TERMINATED." >&2
+  exit 1
+fi
+if gcloud storage objects describe "$BUCKET/requests/next.json" > /dev/null 2>&1; then
+  echo "A back office run is starting ($BUCKET/requests/next.json). Try again once it runs." >&2
+  exit 1
+fi
+
+run_id=$(date -u +%Y%m%d-%H%M%S)
+gcloud compute instances add-metadata "$VM" --project "$PROJECT" --zone "$ZONE" \
+  --metadata "^|^android-run-id=$run_id|android-apps=$*|android-dry-run=$dry|android-tools-ref=$ref|android-workers=$workers|android-requested-by=$(gcloud config get-value account 2> /dev/null)|android-source=cli" > /dev/null
+# The zone sometimes has no capacity for the preferred type (stockout): try other 8 vCPU types,
+# the disks stay where they are. A waited run puts the VM back on $HOME_TYPE at the end.
+type_now() { gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(machineType.basename())'; }
+used=""
+for type in $PREFERRED_TYPE $FALLBACK_TYPES; do
+  [ "$(type_now)" = "$type" ] ||
+    gcloud compute instances set-machine-type "$VM" --project "$PROJECT" --zone "$ZONE" --machine-type "$type" --quiet > /dev/null
+  if err=$(gcloud compute instances start "$VM" --project "$PROJECT" --zone "$ZONE" --quiet 2>&1); then used=$type; break; fi
+  grep -qiE 'stockout|resource_pool_exhausted|does not have enough resources' <<< "$err" || { echo "$err" >&2; exit 1; }
+  echo "No $type capacity in $ZONE right now, trying the next type" >&2
+done
+[ -n "$used" ] || { echo "No capacity in $ZONE for $PREFERRED_TYPE $FALLBACK_TYPES: try again later" >&2; exit 1; }
+echo "Run $run_id started on $used, $workers at a time: $*$([ "$dry" = true ] && echo ' (dry run)')"
+echo "Output: $BUCKET/$run_id/"
+$wait || exit 0
+
+started=$(date +%s)
+while [ "$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(status)')" != TERMINATED ]; do
+  sleep 60
+done
+echo "The builder powered off after $(( ($(date +%s) - started) / 60 )) min on $used."
+[ "$used" = "$HOME_TYPE" ] ||
+  gcloud compute instances set-machine-type "$VM" --project "$PROJECT" --zone "$ZONE" --machine-type "$HOME_TYPE" --quiet > /dev/null ||
+  echo "Could not put $HOME_TYPE back: the VM stays on $used" >&2
+gcloud storage cat "$BUCKET/$run_id/summary.txt" 2> /dev/null ||
+  { echo "No summary: see $BUCKET/$run_id/ and the VM serial console." >&2; exit 1; }
+! grep -qE '^(failed|skipped)' <<< "$(gcloud storage cat "$BUCKET/$run_id/summary.txt")"
