@@ -1,11 +1,15 @@
 #!/bin/bash
 # Builds Play Smart Android apps on the android-builder VM and releases them on the internal track.
-# Started by startup.sh as root, with the run id as argument. The rest comes from instance metadata:
-#   android-apps     "all" or space-separated entries <repo>[@<branch>][=<x.y.z>]
-#   android-dry-run  "true": build and check only, no upload and no commit
-#   android-workers  apps built at the same time (default 1). They share one activated Unity container
-#                    per Unity version (one licence activation) and each slot has its own Gradle home.
-# Everything the run produces goes to gs://steadfast-karma-433913-r9-android-builds/<run id>/.
+# Started by startup.sh as root, with the run id as argument. The rest comes from
+# /data/runs/<run id>.params (a back office request, written by startup.sh) or else instance metadata:
+#   android-apps          "all" or space-separated entries <repo>[@<branch>][=<x.y.z>]
+#   android-dry-run       "true": build and check only, no upload and no commit
+#   android-workers       apps built at the same time (default 1). They share one activated Unity container
+#                         per Unity version (one licence activation) and each slot has its own Gradle home.
+#   android-requested-by  who asked for the run (an admin email, or the gcloud account of the build CLI)
+#   android-source        "back office" or "cli"
+# Everything the run produces goes to gs://steadfast-karma-433913-r9-android-builds/<run id>/; status.json
+# there is rewritten at every stage and every minute (status.py), the back office reads it.
 set -uo pipefail
 export HOME=/root
 
@@ -27,6 +31,8 @@ mkdir -p "$RUN_DIR" /data/repos /data/gradle /data/unity-cache
 
 log() { echo "$(date -u +%H:%M:%S) $*"; }
 md() { curl -sf -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
+PARAMS=/data/runs/$RUN_ID.params
+param() { if [ -f "$PARAMS" ]; then sed -n "s/^$1=//p" "$PARAMS" | head -1; else md "$1"; fi; }
 token() {
   curl -sf -H 'Metadata-Flavor: Google' \
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes=$1" |
@@ -153,8 +159,16 @@ keys = ["REPO", "REF", "PACKAGE", "VERSION_NAME", "VERSION_CODE", "COMMIT", "PUS
 with open(sys.argv[1], "w") as f:
     json.dump({k.lower(): os.environ.get(k, "") for k in keys}, f, indent=2)
 PY
+  case $1 in ok) stage "done" ;; *) stage "$1" ;; esac
+  # The app's logs, so the back office can show them before the run ends (the AAB follows at the end).
+  find "$OUT" -maxdepth 1 -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) |
+    gcloud storage cp --quiet -I "$BUCKET/$RUN_ID/$REPO/" > /dev/null 2>&1 || log "$REPO logs not copied to $BUCKET"
   notify "$1" "$2"
 }
+
+# Live progress (status.py): one stage line per app, then status.json in the bucket. One writer at a time.
+stage() { flock "$RUN_DIR/.status.lock" python3 "$TOOLS/android-builder/status.py" stage "$1"; }
+publish_status() { flock "$RUN_DIR/.status.lock" python3 "$TOOLS/android-builder/status.py" publish; }
 
 # Build notice in #playsmart-builds, in the format of the other build tool. Optional: needs the
 # android-builder-slack-webhook secret (an incoming webhook of that channel). Never on a dry run.
@@ -181,6 +195,13 @@ req = urllib.request.Request(os.environ["SLACK_WEBHOOK"], data=json.dumps({"text
                              headers={"Content-Type": "application/json"})
 urllib.request.urlopen(req, timeout=20).read()
 PY
+}
+
+# The first builder or compiler error of a Unity log, cut to 300 characters.
+unity_error() {
+  local line
+  line=$(grep -m1 -oE '\[AndroidBuilder\] FAIL.*|error CS[0-9]+:.*|BuildFailedException.*|Exception: .*' "$1" 2> /dev/null | head -1)
+  echo "${line:0:300}"
 }
 
 free_gb() { df -BG --output=avail /data | tail -1 | tr -dc 0-9; }
@@ -252,16 +273,18 @@ upload_symbols() { # project dir
 
 build_app() {
   local entry=$1 started t dir ps expected unity_version alias keystore current config play mapping signed expected_sha cfg
-  REPO=${entry%%[@=]*} REF="" VERSION_OVERRIDE="" PACKAGE="" VERSION_NAME="" VERSION_CODE="" COMMIT="" PUSHED=""
+  REPO=${entry%%[@=]*} REF="" VERSION_OVERRIDE="" PACKAGE="" FROM_VERSION="" VERSION_NAME="" VERSION_CODE="" COMMIT="" PUSHED=""
   T_SYNC="" T_PREPARE="" T_BUILD="" T_UPLOAD="" T_TOTAL="" SDKS="" CONFIG="" SIGNATURE="" SYMBOLS="" ALMEDIA_KEY=""
   [[ $entry == *@* ]] && { REF=${entry#*@}; REF=${REF%%=*}; }
   [[ $entry == *=* ]] && VERSION_OVERRIDE=${entry#*=}
-  export REPO REF PACKAGE VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL SDKS CONFIG SIGNATURE SYMBOLS
+  export REPO REF PACKAGE FROM_VERSION VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL SDKS CONFIG SIGNATURE SYMBOLS
   OUT=$RUN_DIR/$REPO
+  export OUT
   mkdir -p "$OUT"
   dir=/data/repos/$REPO
   ps=$dir/ProjectSettings/ProjectSettings.asset
   started=$(date +%s)
+  stage sync
   fail() { T_TOTAL=$(( $(date +%s) - started )); write_result failed "$1"; log "$REPO FAILED: $1"; }
 
   expected=$(python3 -c 'import json, sys; print(next((a["package"] for a in json.load(open(sys.argv[1]))["apps"] if a["repo"] == sys.argv[2]), ""))' \
@@ -294,6 +317,7 @@ build_app() {
   alias=$(tr -d '\r' < "$ps" | sed -n 's/^  AndroidKeyaliasName: //p' | head -1)
   keystore=$(tr -d '\r' < "$ps" | sed -n 's/^  AndroidKeystoreName: //p' | head -1)
   current=$(tr -d '\r' < "$ps" | sed -n 's/^  bundleVersion: //p' | head -1)
+  FROM_VERSION=$current
   [ "$PACKAGE" = "$expected" ] || { fail "applicationIdentifier is '$PACKAGE', android-apps.json says $expected"; return 1; }
   [ -n "$alias" ] || { fail "no AndroidKeyaliasName"; return 1; }
   case "$keystore" in *Android-Keystore/keystore.keystore*) ;; *) fail "AndroidKeystoreName must point to Android-Keystore/keystore.keystore"; return 1 ;; esac
@@ -319,21 +343,25 @@ build_app() {
   cp "$TOOLS/android-builder/AndroidBuilderBatch.cs" "$dir/Assets/ZzAndroidBuilder/Editor/"
   grep -qxF '/Assets/ZzAndroidBuilder*' "$dir/.git/info/exclude" || echo '/Assets/ZzAndroidBuilder*' >> "$dir/.git/info/exclude"
 
+  stage prepare
   unity_container "$unity_version" || { fail "Unity $unity_version could not be activated"; return 1; }
   check_upload_key "$dir/Android-Keystore/keystore.keystore" "$alias" ||
     { fail "android-builder-keystore-pass does not open the $alias key of Android-Keystore/keystore.keystore"; return 1; }
 
   t=$(date +%s)
   unity "$dir" Prepare "$OUT/unity-prepare.log"
-  grep -q '\[AndroidBuilder\] PREPARE OK' "$OUT/unity-prepare.log" || { fail "Force Resolve or Prepare Release failed, see unity-prepare.log"; return 1; }
+  grep -q '\[AndroidBuilder\] PREPARE OK' "$OUT/unity-prepare.log" ||
+    { fail "Force Resolve or Prepare Release failed: $(unity_error "$OUT/unity-prepare.log"), see unity-prepare.log"; return 1; }
   T_PREPARE=$(( $(date +%s) - t ))
 
+  stage build
   t=$(date +%s)
   rm -f "$OUT/$PACKAGE.aab"
   unity "$dir" Build "$OUT/unity-build.log" AB_KS_PASS AB_KA_PASS
-  [ -f "$OUT/$PACKAGE.aab" ] || { fail "build failed, see unity-build.log"; return 1; }
+  [ -f "$OUT/$PACKAGE.aab" ] || { fail "build failed: $(unity_error "$OUT/unity-build.log"), see unity-build.log"; return 1; }
   T_BUILD=$(( $(date +%s) - t ))
 
+  stage check
   # Release checks: what Unity was told (CONFIG line), what the SDK gate saw, then the AAB itself.
   cfg=$(grep -o '\[AndroidBuilder\] CONFIG .*' "$OUT/unity-build.log" | head -1)
   for want in development=False backend=IL2CPP il2cpp=Release pinning=on; do
@@ -356,6 +384,7 @@ build_app() {
     { fail "the AAB is signed with '$signed', the upload key certificate is '$expected_sha'"; return 1; }
   SIGNATURE="${signed:0:11}...${signed: -5}"
   log "$REPO signed with the upload key $SIGNATURE, $CONFIG, checks: $(grep -c '^ok' "$OUT/checks.txt") ok"
+  [ "$DRY_RUN" = true ] || stage upload
   if [ "$DRY_RUN" = true ]; then
     SYMBOLS="$(find "$OUT" -maxdepth 1 -name '*.symbols.zip' -printf '%f ' 2>/dev/null)not uploaded (dry run)"
   else
@@ -373,7 +402,8 @@ build_app() {
     PLAY_ACCESS_TOKEN=$(token "$PLAY_SCOPE") python3 "$TOOLS/scripts/play_release.py" upload --package "$PACKAGE" \
       --aab "$OUT/$PACKAGE.aab" --version-code "$VERSION_CODE" --release-name "$VERSION_NAME ($VERSION_CODE)" \
       --notes-file "$OUT/notes.txt" --mapping "$OUT/mapping.txt" > "$OUT/upload.log" 2>&1 ||
-      { fail "upload to the internal track failed, see upload.log"; return 1; }
+      { scrub "$OUT/upload.log"; fail "upload to the internal track failed, see upload.log"; return 1; }
+    scrub "$OUT/upload.log"
     T_UPLOAD=$(( $(date +%s) - t ))
     commit_and_push "$dir"
   fi
@@ -441,15 +471,27 @@ PY
 }
 
 run_started=$(date +%s)
-DRY_RUN=$(md android-dry-run || echo false)
-WORKERS=$(md android-workers || echo 1)
+DRY_RUN=$(param android-dry-run); [ "$DRY_RUN" = true ] || DRY_RUN=false
+WORKERS=$(param android-workers)
 [[ $WORKERS =~ ^[1-4]$ ]] || WORKERS=1
-entries=$(md android-apps || true)
+entries=$(param android-apps)
 [ "$entries" != all ] || entries=$(python3 -c 'import json, sys; print(" ".join(a["repo"] for a in json.load(open(sys.argv[1]))["apps"]))' "$TOOLS/android-apps.json")
-log "Run $RUN_ID: $entries (dry run: $DRY_RUN, $WORKERS at a time, $(nproc) vCPU), $(free_gb) GB free on /data"
+AB_REQUESTED_BY=$(param android-requested-by) AB_SOURCE=$(param android-source)
+AB_MACHINE_TYPE=$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/machine-type | sed 's#.*/##')
+AB_TOOLS=$(git -C "$TOOLS/.." rev-parse --short HEAD 2> /dev/null)
+AB_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) AB_RUN_LOG=/data/runs/$RUN_ID.log AB_FINISHED_AT=""
+export RUN_ID RUN_DIR BUCKET DRY_RUN WORKERS AB_REQUESTED_BY AB_SOURCE AB_MACHINE_TYPE AB_TOOLS AB_STARTED_AT AB_RUN_LOG AB_FINISHED_AT
+tr ' ' '\n' <<< "$entries" | sed '/^$/d' > "$RUN_DIR/entries"
+[ -f "/data/runs/$RUN_ID.request.json" ] && cp "/data/runs/$RUN_ID.request.json" "$RUN_DIR/request.json"
+log "Run $RUN_ID: $entries (dry run: $DRY_RUN, $WORKERS at a time, $(nproc) vCPU, asked by ${AB_REQUESTED_BY:-?} from ${AB_SOURCE:-cli}), $(free_gb) GB free on /data"
+# The app list of the back office's launch form.
+gcloud storage cp --quiet "$TOOLS/android-apps.json" "$BUCKET/catalog/android-apps.json" > /dev/null 2>&1 || log "catalog not copied to $BUCKET"
+publish_status
+( while sleep 60; do publish_status; done ) > /dev/null 2>&1 &
+HEARTBEAT=$!
 git config --global user.name "Play Smart Android builder"
 git config --global user.email "ps-android-internal@$PROJECT.iam.gserviceaccount.com"
-trap return_licenses EXIT
+trap 'return_licenses; kill $HEARTBEAT 2> /dev/null' EXIT
 
 secrets_ok=true
 load_secrets || secrets_ok=false
@@ -457,7 +499,7 @@ return_licenses                     # a crashed run may have left an activated c
 rm -f /data/repos/.building-*
 declare -a SLOT_PID=()
 for entry in $entries; do
-  REPO=${entry%%[@=]*}; OUT=$RUN_DIR/$REPO; export REPO
+  REPO=${entry%%[@=]*}; OUT=$RUN_DIR/$REPO; export REPO OUT
   if [ "$secrets_ok" != true ]; then
     mkdir -p "$OUT"; write_result failed "secrets missing in Secret Manager, see run.log"; continue
   fi
@@ -484,9 +526,11 @@ done
 wait
 
 return_licenses
+kill $HEARTBEAT 2> /dev/null
 trap - EXIT
 summary
 log "Run finished in $(( ($(date +%s) - run_started) / 60 )) min, $(free_gb) GB free on /data"
+AB_FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) publish_status
 cp "/data/runs/$RUN_ID.log" "$RUN_DIR/run.log" 2>/dev/null
 scrub "$RUN_DIR/run.log"
-gcloud storage cp -r "$RUN_DIR" "$BUCKET/" --quiet > /dev/null 2>&1 || log "copy to $BUCKET failed"
+gcloud storage rsync -r "$RUN_DIR" "$BUCKET/$RUN_ID" --quiet > /dev/null 2>&1 || log "copy to $BUCKET failed"

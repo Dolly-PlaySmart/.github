@@ -51,10 +51,14 @@ if [ "$status" != TERMINATED ]; then
   echo "The builder is $status: a run (or maintenance) is going on. Try again once it is TERMINATED." >&2
   exit 1
 fi
+if gcloud storage objects describe "$BUCKET/requests/next.json" > /dev/null 2>&1; then
+  echo "A back office run is starting ($BUCKET/requests/next.json). Try again once it runs." >&2
+  exit 1
+fi
 
 run_id=$(date -u +%Y%m%d-%H%M%S)
 gcloud compute instances add-metadata "$VM" --project "$PROJECT" --zone "$ZONE" \
-  --metadata "^|^android-run-id=$run_id|android-apps=$*|android-dry-run=$dry|android-tools-ref=$ref|android-workers=$workers" > /dev/null
+  --metadata "^|^android-run-id=$run_id|android-apps=$*|android-dry-run=$dry|android-tools-ref=$ref|android-workers=$workers|android-requested-by=$(gcloud config get-value account 2> /dev/null)|android-source=cli" > /dev/null
 # The zone sometimes has no capacity for the preferred type (stockout): try other 8 vCPU types,
 # the disks stay where they are. A waited run puts the VM back on $HOME_TYPE at the end.
 type_now() { gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(machineType.basename())'; }
