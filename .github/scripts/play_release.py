@@ -203,6 +203,30 @@ def cmd_next_version_code(args):
     output("play_highest_version_code", highest)
 
 
+# Play refuses an edit when the app changed after the edit was opened (a Console change, another
+# commit): "A change was made to the application outside of this Edit, please create a new edit".
+# Nothing was committed, so the whole upload is done again in a new edit.
+EDIT_ATTEMPTS = 4
+
+
+def is_stale_edit(e):
+    return e.status in (400, 409) and "create a new edit" in str(e).lower()
+
+
+def with_fresh_edits(package, attempt_fn, attempts=EDIT_ATTEMPTS, pause=30):
+    """Runs attempt_fn(attempt) until it returns, opening a new edit after each stale-edit refusal."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return attempt_fn(attempt)
+        except PlayError as e:
+            if not is_stale_edit(e) or attempt == attempts:
+                raise
+            wait = pause * attempt
+            print(f"{package}: the app changed on Play during this edit ({e}); new edit in {wait} s "
+                  f"(attempt {attempt + 1} of {attempts})", flush=True)
+            time.sleep(wait)
+
+
 def cmd_upload(args):
     with open(args.aab, "rb") as f:
         data = f.read()
@@ -210,8 +234,22 @@ def cmd_upload(args):
     if args.notes_file and os.path.exists(args.notes_file):
         with open(args.notes_file, encoding="utf-8") as f:
             release_notes = f.read()
+    bundle, uploaded = with_fresh_edits(args.package, lambda attempt: upload_once(args, data, release_notes, attempt))
+    summary([
+        f"### {args.package}: {args.release_name} on internal testing",
+        "",
+        f"- versionCode: `{uploaded}`",
+        f"- sha256: `{bundle.get('sha256', '')}`",
+        f"- Promote with the **Android promote to production** workflow in Dolly-PlaySmart/.github.",
+    ])
+
+
+def upload_once(args, data, release_notes, attempt):
     with Edit(args.package) as edit:
         if args.version_code in known_version_codes(edit):
+            if attempt > 1 and args.version_code in codes_on_track(edit, "internal"):
+                print(f"versionCode {args.version_code} is already on internal testing (an earlier attempt)")
+                return bundle_of(edit, args.version_code), args.version_code
             sys.exit(f"versionCode {args.version_code} already exists on Play for {args.package}")
         print(f"Uploading {args.aab} ({len(data) / 1e6:.1f} MB)")
         bundle = request(
@@ -243,13 +281,21 @@ def cmd_upload(args):
         edit.put_track("internal", [release])
         edit.validate()
         edit.commit()
-    summary([
-        f"### {args.package}: {args.release_name} on internal testing",
-        "",
-        f"- versionCode: `{uploaded}`",
-        f"- sha256: `{bundle.get('sha256', '')}`",
-        f"- Promote with the **Android promote to production** workflow in Dolly-PlaySmart/.github.",
-    ])
+    return bundle, uploaded
+
+
+def codes_on_track(edit, name):
+    found = set()
+    for r in edit.track(name).get("releases") or []:
+        found.update(codes(r))
+    return found
+
+
+def bundle_of(edit, version_code):
+    for b in request("GET", edit.url("/bundles")).get("bundles") or []:
+        if int(b["versionCode"]) == version_code:
+            return b
+    return {}
 
 
 def pick_internal_release(edit, version_code):
