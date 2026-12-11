@@ -94,7 +94,10 @@ activate_unity() { # version, container name
   local version=$1 name=$2 t
   t=$(date +%s)
   docker rm -f "$name" >/dev/null 2>&1
-  docker run -d --name "$name" -v /data:/data -v /data/gradle:/root/.gradle -v /data/unity-cache:/root/.cache/unity3d \
+  # Docker's default soft limit of 1024 open files is too low: after ~20 builds a Unity process passed it and
+  # aborted (Requested file descriptor exceeds maximum, run 20261211-182435).
+  docker run -d --name "$name" --ulimit nofile=65536:65536 \
+    -v /data:/data -v /data/gradle:/root/.gradle -v /data/unity-cache:/root/.cache/unity3d \
     --entrypoint sleep "unityci/editor:ubuntu-$version-android-3" infinity >/dev/null || return 1
   docker exec "$name" git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
   # The extension SDK's Prepare Release regenerates the CJK fonts with a Python script that needs fontTools,
@@ -203,8 +206,27 @@ PY
 # The first builder or compiler error of a Unity log, cut to 300 characters.
 unity_error() {
   local line
-  line=$(grep -m1 -oE '\[AndroidBuilder\] FAIL.*|error CS[0-9]+:.*|BuildFailedException.*|Exception: .*|[A-Za-z0-9.@-]+: ENOENT.*' "$1" 2> /dev/null | head -1)
+  line=$(grep -m1 -oE '\[AndroidBuilder\] FAIL.*|error CS[0-9]+:.*|BuildFailedException.*|Exception: .*|[A-Za-z0-9.@-]+: ENOENT.*|Assertion .* failed' "$1" 2> /dev/null | head -1)
+  [ -n "$line" ] || ! unity_crashed "$1" || line="Unity crashed"
   echo "${line:0:300}"
+}
+
+# A crash of the editor or of a helper the builds share (licensing client, Package Manager cache), not a
+# project error: worth one more try.
+unity_crashed() { grep -qE 'Obtained [0-9]+ stack frames|Assertion .* failed|: ENOENT' "$1" 2> /dev/null; }
+prepared() { grep -q '\[AndroidBuilder\] PREPARE OK' "$OUT/unity-prepare.log"; }
+built() { [ -f "$OUT/$PACKAGE.aab" ]; }
+
+# unity, then once more if Unity crashed without producing what the stage checks for.
+unity_retry() { # project dir, method, log file, success check function, extra env names
+  local dir=$1 method=$2 logfile=$3 ok=$4
+  shift 4
+  unity "$dir" "$method" "$logfile" "$@"
+  "$ok" && return 0
+  unity_crashed "$logfile" || return 1
+  log "$REPO: Unity crashed during $method ($(unity_error "$logfile")), one more try"
+  mv "$logfile" "${logfile%.log}-crash.log"
+  unity "$dir" "$method" "$logfile" "$@"
 }
 
 free_gb() { df -BG --output=avail /data | tail -1 | tr -dc 0-9; }
@@ -250,7 +272,7 @@ check_upload_key() { # keystore, alias
 # Native symbols to Crashlytics, with two retries on a network or server error. Never fails the build:
 # the .symbols.zip stays in the run folder in the bucket.
 upload_symbols() { # project dir
-  local zip app_id wait
+  local zip app_id wait dir
   zip=$(ls "$OUT"/*.symbols.zip 2> /dev/null | head -1)
   [ -n "$zip" ] || { SYMBOLS="none produced"; return 0; }
   app_id=$(python3 -c 'import json, sys; print(next(c["client_info"]["mobilesdk_app_id"] for c in json.load(open(sys.argv[1]))["client"]
@@ -263,15 +285,20 @@ upload_symbols() { # project dir
       chmod +x "$FIREBASE.tmp" && mv "$FIREBASE.tmp" "$FIREBASE"; }
   ) 9> "$FIREBASE.lock"
   [ -x "$FIREBASE" ] || { SYMBOLS="kept, firebase CLI unavailable"; return 0; }
+  # The CLI reads the libraries themselves: given the zip, it fails with "java command failed".
+  dir="$OUT/symbols"
+  rm -rf "$dir" && python3 -m zipfile -e "$zip" "$dir" ||
+    { rm -rf "$dir"; SYMBOLS="kept, $(basename "$zip") could not be unzipped"; return 0; }
+  SYMBOLS="kept, Crashlytics upload failed (symbols.log)"
   for wait in 0 20 60; do
     sleep "$wait"
     if docker exec -e "JAVA_HOME=$JDK" "$CONTAINER" "$FIREBASE" crashlytics:symbols:upload --non-interactive \
-        --app="$app_id" "$zip" > "$OUT/symbols.log" 2>&1; then
-      SYMBOLS="uploaded to Crashlytics"; return 0
+        --app="$app_id" "$dir" > "$OUT/symbols.log" 2>&1; then
+      SYMBOLS="uploaded to Crashlytics"; break
     fi
     grep -qiE '(^|[^0-9])5[0-9]{2}([^0-9]|$)|ECONNRESET|ETIMEDOUT|socket hang up|timed out|unavailable' "$OUT/symbols.log" || break
   done
-  SYMBOLS="kept, Crashlytics upload failed (symbols.log)"
+  rm -rf "$dir"
 }
 
 build_app() {
@@ -352,16 +379,16 @@ build_app() {
     { fail "android-builder-keystore-pass does not open the $alias key of Android-Keystore/keystore.keystore"; return 1; }
 
   t=$(date +%s)
-  unity "$dir" Prepare "$OUT/unity-prepare.log"
-  grep -q '\[AndroidBuilder\] PREPARE OK' "$OUT/unity-prepare.log" ||
+  unity_retry "$dir" Prepare "$OUT/unity-prepare.log" prepared
+  prepared ||
     { fail "Force Resolve or Prepare Release failed: $(unity_error "$OUT/unity-prepare.log"), see unity-prepare.log"; return 1; }
   T_PREPARE=$(( $(date +%s) - t ))
 
   stage build
   t=$(date +%s)
   rm -f "$OUT/$PACKAGE.aab"
-  unity "$dir" Build "$OUT/unity-build.log" AB_KS_PASS AB_KA_PASS
-  [ -f "$OUT/$PACKAGE.aab" ] || { fail "build failed: $(unity_error "$OUT/unity-build.log"), see unity-build.log"; return 1; }
+  unity_retry "$dir" Build "$OUT/unity-build.log" built AB_KS_PASS AB_KA_PASS
+  built || { fail "build failed: $(unity_error "$OUT/unity-build.log"), see unity-build.log"; return 1; }
   T_BUILD=$(( $(date +%s) - t ))
 
   stage check
