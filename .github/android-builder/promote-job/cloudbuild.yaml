@@ -1,0 +1,8 @@
+# Builds the android-promote image as ci-build (the project's default build account has no role).
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+serviceAccount: projects/steadfast-karma-433913-r9/serviceAccounts/ci-build@steadfast-karma-433913-r9.iam.gserviceaccount.com
+options:
+  logging: CLOUD_LOGGING_ONLY

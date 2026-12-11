@@ -331,7 +331,11 @@ build_app() {
     { fail "the AAB is signed with '$signed', the upload key certificate is '$expected_sha'"; return 1; }
   SIGNATURE="${signed:0:11}...${signed: -5}"
   log "$REPO signed with the upload key $SIGNATURE, $CONFIG, checks: $(grep -c '^ok' "$OUT/checks.txt") ok"
-  upload_symbols "$dir"
+  if [ "$DRY_RUN" = true ]; then
+    SYMBOLS="$(find "$OUT" -maxdepth 1 -name '*.symbols.zip' -printf '%f ' 2>/dev/null)not uploaded (dry run)"
+  else
+    upload_symbols "$dir"
+  fi
   log "$REPO symbols: $SYMBOLS"
   mapping=$(find "$dir/Library/Bee" -path '*outputs/mapping/release/mapping.txt' 2>/dev/null | head -1)
   [ -z "$mapping" ] || cp "$mapping" "$OUT/mapping.txt"

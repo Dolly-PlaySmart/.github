@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Google Play releases for the Play Smart Android apps.
 
-Used by the android-build-and-publish and android-promote-production workflows.
-Standard library only. The access token comes from PLAY_ACCESS_TOKEN (Workload
-Identity Federation, scope androidpublisher). Every change goes through one
-edit: insert, change, validate, then commit or delete.
+Used by the android-builder VM, the android-promote Cloud Run job and the
+android-build-and-publish and android-promote-production workflows.
+Standard library only. The access token comes from PLAY_ACCESS_TOKEN, or from the
+metadata server when PLAY_TOKEN_SOURCE=metadata (a VM or a Cloud Run job running
+as the service account). Every change goes through one edit: insert, change,
+validate, then commit or delete.
+
+PLAY_CONFIRM_REQUIRED=1 (set on the android-promote job): promote is a dry run
+unless --confirm is given, and --confirm needs --go (who gave the go).
 
 Commands:
   next-version-code  print the highest versionCode Play knows for the app, plus 1
@@ -34,10 +39,25 @@ class PlayError(Exception):
         self.status = status
 
 
+_token = None
+
+
 def token():
+    global _token
+    if _token:
+        return _token
     value = os.environ.get("PLAY_ACCESS_TOKEN", "")
+    if not value and os.environ.get("PLAY_TOKEN_SOURCE") == "metadata":
+        req = urllib.request.Request(
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+            "?scopes=https://www.googleapis.com/auth/androidpublisher",
+            headers={"Metadata-Flavor": "Google"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            value = json.loads(resp.read())["access_token"]
     if not value:
         sys.exit("PLAY_ACCESS_TOKEN is not set")
+    _token = value
     return value
 
 
@@ -160,6 +180,12 @@ def output(name, value):
     print(f"{name}={value}")
 
 
+def log_event(**fields):
+    """One JSON line on stdout: Cloud Logging stores it as a structured entry."""
+    fields.setdefault("severity", "NOTICE")
+    print(json.dumps(fields, sort_keys=True), flush=True)
+
+
 def describe(release):
     fraction = release.get("userFraction")
     rollout = f", {round(float(fraction) * 100, 2)} %" if fraction is not None else ""
@@ -243,32 +269,62 @@ def cmd_promote(args):
     rollout = float(args.rollout)
     if not 0 < rollout <= 100:
         sys.exit("rollout must be in ]0, 100]")
-    with Edit(args.package) as edit:
-        source = pick_internal_release(edit, args.version_code)
-        vc = max(codes(source))
-        production = edit.track("production").get("releases") or []
-        live = [c for r in production if r.get("status") in ("completed", "inProgress", "halted") for c in codes(r)]
-        if live and vc <= max(live):
-            sys.exit(f"{args.package}: versionCode {vc} is not above production ({max(live)})")
-        release = {"name": source.get("name") or str(vc), "versionCodes": [str(vc)]}
-        if rollout >= 100:
-            release["status"] = "completed"
-        else:
-            release["status"] = "inProgress"
-            release["userFraction"] = round(rollout / 100.0, 4)
-        if args.notes_mode == "copy":
-            if source.get("releaseNotes"):
-                release["releaseNotes"] = source["releaseNotes"]
-        elif args.notes_mode == "custom":
-            release["releaseNotes"] = notes(args.notes_text)
-        edit.put_track("production", [release])
-        edit.validate()
-        if args.dry_run:
-            verdict = "validated by Google, not sent (dry run)"
-        else:
-            edit.commit()
-            verdict = "sent to Google review"
-    summary([f"- **{args.package}**: {describe(release)}: {verdict}"])
+    dry_run = args.dry_run
+    if os.environ.get("PLAY_CONFIRM_REQUIRED") == "1":
+        dry_run = dry_run or not args.confirm
+        if not dry_run and not args.go.strip():
+            sys.exit("--confirm needs --go: who gave the go for this release")
+    event = {
+        "event": "android_promote", "package": args.package, "requested_version_code": args.version_code,
+        "rollout": rollout, "dry_run": dry_run, "go": args.go, "requested_by": args.requested_by,
+    }
+    try:
+        with Edit(args.package) as edit:
+            source = pick_internal_release(edit, args.version_code)
+            vc = max(codes(source))
+            event["version_code"] = vc
+            production = edit.track("production").get("releases") or []
+            live_releases = [r for r in production if r.get("status") in ("completed", "inProgress", "halted")]
+            live = [c for r in live_releases for c in codes(r)]
+            current = max(live_releases, key=lambda r: max(codes(r))) if live_releases else None
+            event["production_before"] = describe(current) if current else "none"
+            if live and vc <= max(live):
+                raise SystemExit(f"{args.package}: versionCode {vc} is not above production ({max(live)})")
+            release = {"name": source.get("name") or str(vc), "versionCodes": [str(vc)]}
+            if rollout >= 100:
+                release["status"] = "completed"
+            else:
+                release["status"] = "inProgress"
+                release["userFraction"] = round(rollout / 100.0, 4)
+            if args.notes_mode == "copy":
+                if source.get("releaseNotes"):
+                    release["releaseNotes"] = source["releaseNotes"]
+            elif args.notes_mode == "copy-production":
+                if current and current.get("releaseNotes"):
+                    release["releaseNotes"] = current["releaseNotes"]
+            elif args.notes_mode == "custom":
+                release["releaseNotes"] = notes(args.notes_text)
+            event["release_notes"] = release.get("releaseNotes", [])
+            edit.put_track("production", [release])
+            edit.validate()
+            if dry_run:
+                verdict = "validated by Google, not sent (dry run)"
+            else:
+                edit.commit()
+                verdict = "sent to Google review"
+        event.update(result="dry_run" if dry_run else "sent_for_review", production_after=describe(release))
+    except SystemExit as e:
+        event.update(result="refused", reason=str(e.code), severity="WARNING")
+        log_event(**event)
+        raise
+    except PlayError as e:
+        event.update(result="error", reason=str(e), severity="ERROR")
+        log_event(**event)
+        raise
+    log_event(**event)
+    summary([
+        f"- **{args.package}**: production {event['production_before']} -> {describe(release)}: {verdict}",
+    ])
 
 
 def cmd_rollout(args):
@@ -342,9 +398,12 @@ def main():
     s.add_argument("--package", required=True)
     s.add_argument("--version-code", type=int, default=0)
     s.add_argument("--rollout", default="100")
-    s.add_argument("--notes-mode", choices=["none", "copy", "custom"], default="none")
+    s.add_argument("--notes-mode", choices=["none", "copy", "copy-production", "custom"], default="none")
     s.add_argument("--notes-text", default="")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--confirm", action="store_true", help="act (needed when PLAY_CONFIRM_REQUIRED=1)")
+    s.add_argument("--go", default="", help="who gave the go, logged with the promotion")
+    s.add_argument("--requested-by", default="", help="who ran the command, logged with the promotion")
     s.set_defaults(func=cmd_promote)
 
     s = sub.add_parser("rollout")
@@ -359,6 +418,9 @@ def main():
     s.set_defaults(func=cmd_status)
 
     args = p.parse_args()
+    allowed = os.environ.get("PLAY_ALLOWED_COMMANDS")
+    if allowed and args.command not in allowed.split(","):
+        sys.exit(f"{args.command} is not allowed here (allowed: {allowed})")
     try:
         args.func(args)
     except PlayError as e:
