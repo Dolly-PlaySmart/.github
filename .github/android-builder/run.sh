@@ -3,6 +3,8 @@
 # Started by startup.sh as root, with the run id as argument. The rest comes from instance metadata:
 #   android-apps     "all" or space-separated entries <repo>[@<branch>][=<x.y.z>]
 #   android-dry-run  "true": build and check only, no upload and no commit
+#   android-workers  apps built at the same time (default 1). They share one activated Unity container
+#                    per Unity version (one licence activation) and each slot has its own Gradle home.
 # Everything the run produces goes to gs://steadfast-karma-433913-r9-android-builds/<run id>/.
 set -uo pipefail
 export HOME=/root
@@ -70,12 +72,20 @@ load_secrets() {
   [ -z "$missing" ] || { log "Missing in Secret Manager:$missing"; return 1; }
 }
 
-# One container per Unity version, activated once per run and returned at the end.
-declare -A CONTAINERS=()
+# One container per Unity version, activated once per run (under a lock: workers share it) and
+# returned at the end.
 CONTAINER=""
 unity_container() {
-  local version=$1 name="unity-${1//./-}" t
-  if [ -n "${CONTAINERS[$version]:-}" ]; then CONTAINER=${CONTAINERS[$version]}; return 0; fi
+  CONTAINER="unity-${1//./-}"
+  (
+    flock 9
+    docker exec "$CONTAINER" test -f /root/.ab-activated > /dev/null 2>&1 && exit 0
+    activate_unity "$1" "$CONTAINER"
+  ) 9> "/data/runs/$CONTAINER.lock"
+}
+
+activate_unity() { # version, container name
+  local version=$1 name=$2 t
   t=$(date +%s)
   docker rm -f "$name" >/dev/null 2>&1
   docker run -d --name "$name" -v /data:/data -v /data/gradle:/root/.gradle -v /data/unity-cache:/root/.cache/unity3d \
@@ -90,20 +100,21 @@ unity_container() {
     return 1
   fi
   docker exec "$name" rm -f /tmp/activation.log
-  CONTAINERS[$version]=$name
-  CONTAINER=$name
+  docker exec "$name" touch /root/.ab-activated
   log "Unity $version activated in $(( $(date +%s) - t )) s"
 }
 
+# Returns the licence of every Unity container (also the ones a crashed run left) and removes them.
 return_licenses() {
-  local version name
-  for version in "${!CONTAINERS[@]}"; do
-    name=${CONTAINERS[$version]}
-    if docker exec -e UNITY_EMAIL -e UNITY_PASSWORD "$name" bash -c \
+  local name
+  for name in $(docker ps -a --format '{{.Names}}' | grep '^unity-'); do
+    if ! docker exec "$name" test -f /root/.ab-activated > /dev/null 2>&1; then
+      :
+    elif docker exec -e UNITY_EMAIL -e UNITY_PASSWORD "$name" bash -c \
         'unity-editor -quit -nographics -returnlicense -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" -logFile /dev/null > /dev/null 2>&1'; then
-      log "Unity $version license returned"
+      log "${name#unity-} license returned"
     else
-      log "Unity $version license return FAILED: free the seat at id.unity.com"
+      log "${name#unity-} license return FAILED: free the seat at id.unity.com"
     fi
     docker rm -f "$name" >/dev/null
   done
@@ -113,6 +124,9 @@ unity() { # project dir, method, log file, extra env names
   local dir=$1 method=$2 logfile=$3 name code
   shift 3
   local envs=(-e "AB_OUT=$OUT" -e GH_TOKEN)
+  # Slot 1 keeps the historical Gradle home; other slots get their own, so one build stopping its
+  # Gradle daemon never kills another build's.
+  [ "${SLOT:-1}" = 1 ] || envs+=(-e "GRADLE_USER_HOME=/root/.gradle/slot$SLOT")
   for name in "$@"; do envs+=(-e "$name"); done
   docker exec "${envs[@]}" "$CONTAINER" timeout --kill-after=2m "$UNITY_TIMEOUT" \
     unity-editor -quit -nographics -projectPath "$dir" -buildTarget Android \
@@ -120,7 +134,7 @@ unity() { # project dir, method, log file, extra env names
   code=$?
   if [ "$code" = 124 ] || [ "$code" = 137 ]; then
     log "Unity $method timed out after $UNITY_TIMEOUT"
-    docker exec "$CONTAINER" pkill -9 -f '/opt/unity/Editor/Unity|gradle' > /dev/null 2>&1
+    docker exec "$CONTAINER" pkill -9 -f -- "-projectPath $dir " > /dev/null 2>&1
   fi
   scrub "$logfile"
   return "$code"
@@ -213,11 +227,13 @@ upload_symbols() { # project dir
   app_id=$(python3 -c 'import json, sys; print(next(c["client_info"]["mobilesdk_app_id"] for c in json.load(open(sys.argv[1]))["client"]
     if c["client_info"]["android_client_info"]["package_name"] == sys.argv[2]))' "$1/Assets/google-services.json" "$PACKAGE" 2> /dev/null)
   [ -n "$app_id" ] || { SYMBOLS="kept, no Firebase app for $PACKAGE"; return 0; }
-  if [ ! -x "$FIREBASE" ]; then
-    mkdir -p "$(dirname "$FIREBASE")"
-    curl -sfL -o "$FIREBASE.tmp" https://firebase.tools/bin/linux/latest && chmod +x "$FIREBASE.tmp" && mv "$FIREBASE.tmp" "$FIREBASE" ||
-      { SYMBOLS="kept, firebase CLI unavailable"; return 0; }
-  fi
+  mkdir -p "$(dirname "$FIREBASE")"
+  (
+    flock 9
+    [ -x "$FIREBASE" ] || { curl -sfL -o "$FIREBASE.tmp" https://firebase.tools/bin/linux/latest &&
+      chmod +x "$FIREBASE.tmp" && mv "$FIREBASE.tmp" "$FIREBASE"; }
+  ) 9> "$FIREBASE.lock"
+  [ -x "$FIREBASE" ] || { SYMBOLS="kept, firebase CLI unavailable"; return 0; }
   for wait in 0 20 60; do
     sleep "$wait"
     if docker exec -e "JAVA_HOME=$JDK" "$CONTAINER" "$FIREBASE" crashlytics:symbols:upload --non-interactive \
@@ -247,9 +263,13 @@ build_app() {
     "$TOOLS/android-apps.json" "$REPO")
   [ -n "$expected" ] || { fail "$REPO is not in android-apps.json"; return 1; }
 
-  if [ "$(free_gb)" -lt 40 ]; then
-    log "Less than 40 GB free: removing the other projects' Library/Bee"
-    find /data/repos -mindepth 3 -maxdepth 3 -path '*/Library/Bee' ! -path "$dir/*" -exec rm -rf {} +
+  if [ "$(free_gb)" -lt $(( 25 + 15 * WORKERS )) ]; then
+    log "Low disk: removing Library/Bee of the projects not being built"
+    local bee r
+    for bee in /data/repos/*/Library/Bee; do
+      r=${bee#/data/repos/}; r=${r%%/*}
+      [ -e "/data/repos/.building-$r" ] || rm -rf "${bee:?}"
+    done
   fi
 
   t=$(date +%s)
@@ -413,25 +433,46 @@ PY
 
 run_started=$(date +%s)
 DRY_RUN=$(md android-dry-run || echo false)
+WORKERS=$(md android-workers || echo 1)
+[[ $WORKERS =~ ^[1-4]$ ]] || WORKERS=1
 entries=$(md android-apps || true)
 [ "$entries" != all ] || entries=$(python3 -c 'import json, sys; print(" ".join(a["repo"] for a in json.load(open(sys.argv[1]))["apps"]))' "$TOOLS/android-apps.json")
-log "Run $RUN_ID: $entries (dry run: $DRY_RUN), $(free_gb) GB free on /data"
+log "Run $RUN_ID: $entries (dry run: $DRY_RUN, $WORKERS at a time, $(nproc) vCPU), $(free_gb) GB free on /data"
 git config --global user.name "Play Smart Android builder"
 git config --global user.email "ps-android-internal@$PROJECT.iam.gserviceaccount.com"
 trap return_licenses EXIT
 
 secrets_ok=true
 load_secrets || secrets_ok=false
+return_licenses                     # a crashed run may have left an activated container
+rm -f /data/repos/.building-*
+declare -a SLOT_PID=()
 for entry in $entries; do
   REPO=${entry%%[@=]*}; OUT=$RUN_DIR/$REPO; export REPO
   if [ "$secrets_ok" != true ]; then
-    mkdir -p "$OUT"; write_result failed "secrets missing in Secret Manager, see run.log"
-  elif [ $(( DEADLINE - $(date +%s) )) -lt "$APP_MIN_TIME" ]; then
-    mkdir -p "$OUT"; write_result skipped "time guard: not enough time left in this run"
-  else
-    build_app "$entry"
+    mkdir -p "$OUT"; write_result failed "secrets missing in Secret Manager, see run.log"; continue
   fi
+  slot=""
+  while [ -z "$slot" ]; do
+    for i in $(seq 1 "$WORKERS"); do
+      pid=${SLOT_PID[$i]:-}
+      if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then slot=$i; break; fi
+    done
+    [ -n "$slot" ] || wait -n 2> /dev/null || true
+  done
+  if [ $(( DEADLINE - $(date +%s) )) -lt "$APP_MIN_TIME" ]; then
+    mkdir -p "$OUT"; write_result skipped "time guard: not enough time left in this run"; continue
+  fi
+  (
+    SLOT=$slot
+    touch "/data/repos/.building-$REPO"
+    build_app "$entry"
+    rm -f "/data/repos/.building-$REPO"
+  ) &
+  SLOT_PID[$slot]=$!
+  log "$REPO started in slot $slot"
 done
+wait
 
 return_licenses
 trap - EXIT
