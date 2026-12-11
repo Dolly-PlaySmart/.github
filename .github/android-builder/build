@@ -14,6 +14,8 @@ PROJECT=steadfast-karma-433913-r9
 ZONE=us-central1-a
 VM=android-builder
 BUCKET=gs://$PROJECT-android-builds
+PREFERRED_TYPE=t2d-standard-8
+FALLBACK_TYPES="n2d-standard-8 c2d-standard-8 n2-standard-8"
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 dry=false wait=true ref=main
@@ -45,8 +47,19 @@ fi
 run_id=$(date -u +%Y%m%d-%H%M%S)
 gcloud compute instances add-metadata "$VM" --project "$PROJECT" --zone "$ZONE" \
   --metadata "^|^android-run-id=$run_id|android-apps=$*|android-dry-run=$dry|android-tools-ref=$ref" > /dev/null
-gcloud compute instances start "$VM" --project "$PROJECT" --zone "$ZONE" --quiet > /dev/null
-echo "Run $run_id started: $*$([ "$dry" = true ] && echo ' (dry run)')"
+# The zone sometimes has no capacity for the preferred type (stockout): try other 8 vCPU types,
+# the disks stay where they are. A waited run puts the preferred type back at the end.
+type_now() { gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(machineType.basename())'; }
+used=""
+for type in $PREFERRED_TYPE $FALLBACK_TYPES; do
+  [ "$(type_now)" = "$type" ] ||
+    gcloud compute instances set-machine-type "$VM" --project "$PROJECT" --zone "$ZONE" --machine-type "$type" --quiet > /dev/null
+  if err=$(gcloud compute instances start "$VM" --project "$PROJECT" --zone "$ZONE" --quiet 2>&1); then used=$type; break; fi
+  grep -qiE 'stockout|resource_pool_exhausted|does not have enough resources' <<< "$err" || { echo "$err" >&2; exit 1; }
+  echo "No $type capacity in $ZONE right now, trying the next type" >&2
+done
+[ -n "$used" ] || { echo "No capacity in $ZONE for $PREFERRED_TYPE $FALLBACK_TYPES: try again later" >&2; exit 1; }
+echo "Run $run_id started on $used: $*$([ "$dry" = true ] && echo ' (dry run)')"
 echo "Output: $BUCKET/$run_id/"
 $wait || exit 0
 
@@ -54,7 +67,10 @@ started=$(date +%s)
 while [ "$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(status)')" != TERMINATED ]; do
   sleep 60
 done
-echo "The builder powered off after $(( ($(date +%s) - started) / 60 )) min."
+echo "The builder powered off after $(( ($(date +%s) - started) / 60 )) min on $used."
+[ "$used" = "$PREFERRED_TYPE" ] ||
+  gcloud compute instances set-machine-type "$VM" --project "$PROJECT" --zone "$ZONE" --machine-type "$PREFERRED_TYPE" --quiet > /dev/null ||
+  echo "Could not put $PREFERRED_TYPE back: the VM stays on $used" >&2
 gcloud storage cat "$BUCKET/$run_id/summary.txt" 2> /dev/null ||
   { echo "No summary: see $BUCKET/$run_id/ and the VM serial console." >&2; exit 1; }
 ! gcloud storage cat "$BUCKET/$run_id/summary.txt" | grep -qE '^(failed|skipped)'
