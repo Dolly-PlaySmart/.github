@@ -161,6 +161,24 @@ class PromoteResults(Run):
         self.assertEqual(self.written, {})
 
 
+class OptionForm(Run):
+    """The API passes every option as --name=value, so a value that starts with "-" is never an option."""
+
+    def test_every_option_accepts_the_equals_form(self):
+        play = FakePlay(internal(48), production(46))
+        code, _, _ = self.run_cli(
+            play, "promote", f"--package={PKG}", "--version-code=48", "--rollout=20", "--notes-mode=none",
+            f"--result-id={ID}", "--requested-by=-kevin@dolly.gg", "--go=--confirm in back office, 2026-12-18", "--confirm")
+        self.assertEqual(code, 0)
+        self.assertTrue(play.committed)
+        result = self.written[f"promote/results/{ID}.json"]
+        self.assertEqual((result["requested_by"], result["go"], result["rollout"]), ("-kevin@dolly.gg", "--confirm in back office, 2026-12-18", 20.0))
+        self.written.clear()
+        code, _, _ = self.run_cli(play, "snapshot", f"--packages={PKG},gg.dolly.other", "--requested-by=-x")
+        self.assertEqual(code, 0)
+        self.assertIn("promote/state/gg.dolly.other.json", self.written)
+
+
 class Snapshot(Run):
     def test_writes_one_state_file_per_app_with_the_review_state(self):
         play = FakePlay(internal(48), production(46), lifecycle=[
