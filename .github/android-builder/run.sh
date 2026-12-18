@@ -8,6 +8,10 @@
 #                         per Unity version (one licence activation) and each slot has its own Gradle home.
 #   android-requested-by  who asked for the run (an admin email, or the gcloud account of the build CLI)
 #   android-source        "back office" or "cli"
+#   android-localization-baseline      "true": after the AAB checks, export the child game's localization baseline
+#                         with the extension SDK (opt-in, default off; read from instance metadata only)
+#   android-localization-baseline-url  optional read-only lookup (HTTPS, environment included) the export is
+#                         compared with; its bearer is the secret android-builder-localization-baseline-token
 # Everything the run produces goes to gs://steadfast-karma-433913-r9-android-builds/<run id>/; status.json
 # there is rewritten at every stage and every minute (status.py), the back office reads it.
 set -uo pipefail
@@ -27,6 +31,14 @@ RUN_DIR=/data/out/$RUN_ID
 UNITY_TIMEOUT=120m
 DEADLINE=$(( $(date +%s) + 7 * 3600 ))   # no app starts after 7 h; the VM itself hard-stops at 8 h
 APP_MIN_TIME=$(( 75 * 60 ))
+# Opt-in post-build localization baseline (localization_baseline.py). The staging folder is on /data but outside
+# RUN_DIR, so nothing unvalidated is ever copied to the bucket.
+LOC_METHOD=PlaySmart.Extension.Editor.Localization.PlaySmartRemoteCopyRelease.ExportBaselineBatch
+LOC_HOST_REPO=playsmart-app
+LOC_STAGING=/data/localization-staging
+LOC_ARTIFACT=postbuild-localization-baseline.json   # same name as localization_baseline.ARTIFACT
+LOC_TIMEOUT=10m
+LOC_ENABLED=false LOC_URL="" LOC_TOKEN="" LOC_BASELINE=""
 mkdir -p "$RUN_DIR" /data/repos /data/gradle /data/unity-cache
 
 log() { echo "$(date -u +%H:%M:%S) $*"; }
@@ -158,18 +170,26 @@ unity() { # project dir, method, log file, extra env names
 }
 
 write_result() { # status, message
+  local copied=false
   STATUS=$1 MESSAGE=$2 python3 - "$OUT/result.json" <<'PY'
 import json, os, sys
 keys = ["REPO", "REF", "PACKAGE", "VERSION_NAME", "VERSION_CODE", "COMMIT", "PUSHED", "STATUS", "MESSAGE",
         "SDKS", "CONFIG", "SIGNATURE", "SYMBOLS", "T_SYNC", "T_PREPARE", "T_BUILD", "T_UPLOAD", "T_TOTAL"]
+result = {k.lower(): os.environ.get(k, "") for k in keys}
+# Opt-in post-build localization baseline (localization_baseline.py): only on a successful build.
+if os.environ.get("STATUS") == "ok" and os.environ.get("LOC_BASELINE"):
+    try:
+        result["localization_baseline"] = json.loads(os.environ["LOC_BASELINE"])
+    except ValueError:
+        pass
 with open(sys.argv[1], "w") as f:
-    json.dump({k.lower(): os.environ.get(k, "") for k in keys}, f, indent=2)
+    json.dump(result, f, indent=2)
 PY
   case $1 in ok) stage "done" ;; *) stage "$1" ;; esac
   # The app's logs, so the back office can show them before the run ends (the AAB follows at the end).
   find "$OUT" -maxdepth 1 -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) |
-    gcloud storage cp --quiet -I "$BUCKET/$RUN_ID/$REPO/" > /dev/null 2>&1 || log "$REPO logs not copied to $BUCKET"
-  notify "$1" "$2"
+    gcloud storage cp --quiet -I "$BUCKET/$RUN_ID/$REPO/" > /dev/null 2>&1 && copied=true || log "$REPO logs not copied to $BUCKET"
+  AB_COPIED=$copied notify "$1" "$2"
 }
 
 # Live progress (status.py): one stage line per app, then status.json in the bucket. One writer at a time.
@@ -195,6 +215,17 @@ else:
     text = f":x: *{name}* — build failed\n{details}"
 if config:
     text += f"\n{config}"
+# Opt-in post-build localization baseline: successful builds only; the link only when this copy succeeded.
+if e("STATUS") == "ok" and e("LOC_BASELINE"):
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "android-builder"))
+        import localization_baseline
+        line = localization_baseline.notice_line(e("STATUS"), e("DRY_RUN") == "true", e("LOC_BASELINE"),
+                                                 e("AB_COPIED") == "true", e("BUCKET"), e("RUN_ID"), e("REPO"))
+        if line:
+            text += f"\n{line}"
+    except Exception:
+        pass
 if e("STATUS") != "ok":
     text += f"\n```{e('MESSAGE')}```"
 req = urllib.request.Request(os.environ["SLACK_WEBHOOK"], data=json.dumps({"text": text}).encode(),
@@ -303,13 +334,63 @@ upload_symbols() { # project dir
   rm -rf "$dir"
 }
 
+# Opt-in post-build localization baseline of a child game (instance metadata android-localization-baseline=true).
+# The extension SDK exports the baseline of the built project into a staging folder outside the run folder;
+# localization_baseline.py validates it, keeps it in $OUT as $LOC_ARTIFACT and, except on a dry run, compares its
+# keys with the last baseline (optional read-only lookup). Best effort: whatever happens here, the build keeps its
+# status; LOC_BASELINE is only a diagnostic for result.json and the Slack notice. The Prepare baselines are
+# another thing and stay as they are.
+localization_baseline() { # project dir
+  local dir=$1 stage_dir out logfile code
+  local envs=(-e GH_TOKEN)
+  [ "$LOC_ENABLED" = true ] || return 0
+  if [ "$REPO" = "$LOC_HOST_REPO" ]; then log "$REPO localization baseline: skipped (host app)"; return 0; fi
+  # Exact marker from the current build's compiled SDK (AndroidBuilderBatch), never cached sources.
+  if ! grep -Fxq "[AndroidBuilder] LOCALIZATION_BASELINE_METHOD $LOC_METHOD" "$OUT/unity-build.log" 2> /dev/null; then
+    log "$REPO localization baseline: skipped (extension SDK without ExportBaselineBatch)"; return 0
+  fi
+  if ! mkdir -p "$LOC_STAGING" || ! stage_dir=$(mktemp -d "$LOC_STAGING/$RUN_ID.$REPO.XXXXXX"); then
+    LOC_BASELINE='{"status":"failed","reason":"no staging folder"}'
+    log "$REPO localization baseline: no staging folder"; return 0
+  fi
+  out=$stage_dir/baseline.json
+  logfile=$OUT/unity-localization-baseline.log
+  [ "${SLOT:-1}" = 1 ] || envs+=(-e "GRADLE_USER_HOME=/root/.gradle/slot$SLOT" -e "UPM_CACHE_ROOT=/root/.cache/Unity/upm-slot$SLOT")
+  # Short and bounded: timeout only signals its own child, never a pattern-matched kill.
+  docker exec "${envs[@]}" "$CONTAINER" timeout --kill-after=30s "$LOC_TIMEOUT" \
+    unity-editor -batchmode -nographics -projectPath "$dir" -buildTarget Android \
+    -executeMethod "$LOC_METHOD" -baselineOut "$out" -logFile "$logfile" > "$stage_dir/stdout.log" 2>&1
+  code=$?
+  scrub "$logfile" "$stage_dir/stdout.log"
+  LOC_BASELINE=$(timeout 120 \
+    python3 -I "$TOOLS/android-builder/localization_baseline.py" run --baseline-out "$out" --log "$logfile" \
+    --log "$stage_dir/stdout.log" --app "$PACKAGE" --version-code "$VERSION_CODE" --out-dir "$OUT" \
+    --exit-code "$code" --dry-run "$DRY_RUN" --validate-only 2> "$stage_dir/helper.log") ||
+    { LOC_BASELINE='{"status":"failed","reason":"validation helper error"}'; rm -f "$OUT/$LOC_ARTIFACT"; }
+  # Optional comparison: own short deadline; failure only marks comparison unavailable, keeps artifact and keys.
+  if [ "$DRY_RUN" != true ] && [ -f "$OUT/$LOC_ARTIFACT" ]; then
+    local compared
+    if compared=$(printf '%s' "$LOC_BASELINE" | LOCALIZATION_BASELINE_URL=$LOC_URL LOCALIZATION_BASELINE_TOKEN=$LOC_TOKEN \
+        timeout --kill-after=2s 15s python3 -I "$TOOLS/android-builder/localization_baseline.py" compare-artifact \
+        --app "$PACKAGE" --version-code "$VERSION_CODE" --out-dir "$OUT" 2>> "$stage_dir/helper.log") && [ -n "$compared" ]; then
+      LOC_BASELINE=$compared
+    else
+      echo "comparison unavailable (timeout or error)" >> "$stage_dir/helper.log"
+    fi
+  fi
+  log "$REPO localization baseline: $(tail -1 "$stage_dir/helper.log" 2> /dev/null | cut -c1-300)"
+  rm -f -- "$out" "$stage_dir/stdout.log" "$stage_dir/helper.log"
+  rmdir -- "$stage_dir" 2> /dev/null || true
+  return 0
+}
+
 build_app() {
   local entry=$1 started t dir ps expected unity_version alias keystore current config play mapping signed expected_sha cfg
   REPO=${entry%%[@=]*} REF="" VERSION_OVERRIDE="" PACKAGE="" FROM_VERSION="" VERSION_NAME="" VERSION_CODE="" COMMIT="" PUSHED=""
-  T_SYNC="" T_PREPARE="" T_BUILD="" T_UPLOAD="" T_TOTAL="" SDKS="" CONFIG="" SIGNATURE="" SYMBOLS="" ALMEDIA_KEY=""
+  T_SYNC="" T_PREPARE="" T_BUILD="" T_UPLOAD="" T_TOTAL="" SDKS="" CONFIG="" SIGNATURE="" SYMBOLS="" ALMEDIA_KEY="" LOC_BASELINE=""
   [[ $entry == *@* ]] && { REF=${entry#*@}; REF=${REF%%=*}; }
   [[ $entry == *=* ]] && VERSION_OVERRIDE=${entry#*=}
-  export REPO REF PACKAGE FROM_VERSION VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL SDKS CONFIG SIGNATURE SYMBOLS
+  export REPO REF PACKAGE FROM_VERSION VERSION_NAME VERSION_CODE COMMIT PUSHED T_SYNC T_PREPARE T_BUILD T_UPLOAD T_TOTAL SDKS CONFIG SIGNATURE SYMBOLS LOC_BASELINE
   OUT=$RUN_DIR/$REPO
   export OUT
   mkdir -p "$OUT"
@@ -389,7 +470,12 @@ build_app() {
   stage build
   t=$(date +%s)
   rm -f "$OUT/$PACKAGE.aab"
-  unity_retry "$dir" Build "$OUT/unity-build.log" built AB_KS_PASS AB_KA_PASS
+  local -a baseline_probe=()
+  if [ "$LOC_ENABLED" = true ] && [ "$REPO" != "$LOC_HOST_REPO" ]; then
+    local -x AB_LOCALIZATION_BASELINE_PROBE=true
+    baseline_probe+=(AB_LOCALIZATION_BASELINE_PROBE)
+  fi
+  unity_retry "$dir" Build "$OUT/unity-build.log" built AB_KS_PASS AB_KA_PASS "${baseline_probe[@]}"
   built || { fail "build failed: $(unity_error "$OUT/unity-build.log"), see unity-build.log"; return 1; }
   T_BUILD=$(( $(date +%s) - t ))
 
@@ -416,6 +502,7 @@ build_app() {
     { fail "the AAB is signed with '$signed', the upload key certificate is '$expected_sha'"; return 1; }
   SIGNATURE="${signed:0:11}...${signed: -5}"
   log "$REPO signed with the upload key $SIGNATURE, $CONFIG, checks: $(grep -c '^ok' "$OUT/checks.txt") ok"
+  localization_baseline "$dir" || true
   [ "$DRY_RUN" = true ] || stage upload
   if [ "$DRY_RUN" = true ]; then
     SYMBOLS="$(find "$OUT" -maxdepth 1 -name '*.symbols.zip' -printf '%f ' 2>/dev/null)not uploaded (dry run)"
@@ -527,6 +614,14 @@ trap 'return_licenses; kill $HEARTBEAT 2> /dev/null' EXIT
 
 secrets_ok=true
 load_secrets || secrets_ok=false
+# Opt-in post-build localization baseline: instance metadata only. The lookup and its bearer are read only when
+# the run can release, never on a dry run; neither is ever logged or exported.
+LOC_ENABLED=$(md android-localization-baseline); [ "$LOC_ENABLED" = true ] || LOC_ENABLED=false
+if [ "$LOC_ENABLED" = true ] && [ "$DRY_RUN" != true ]; then
+  LOC_URL=$(md android-localization-baseline-url)
+  [ -z "$LOC_URL" ] || LOC_TOKEN=$(secret localization-baseline-token)
+fi
+[ "$LOC_ENABLED" != true ] || log "Post-build localization baseline on (comparison $([ -n "$LOC_URL" ] && echo configured || echo off))"
 return_licenses                     # a crashed run may have left an activated container
 rm -f /data/repos/.building-*
 declare -a SLOT_PID=()
