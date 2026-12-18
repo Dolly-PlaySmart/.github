@@ -100,11 +100,8 @@ Read the GitBook first (architecture + onboarding), then the repo READMEs.
 
 | Name | Role | GitHub |
 |------|------|--------|
-| Martin | Senior Unity dev — Platform & games | @martiin3d |
-| Tom | Unity dev — Platform & games | @Tomerzz |
 | David | Unity/games dev | @dav-dev |
 | Ayrton | Backend dev — API & SDK | @Simerca |
-| Ciprian | Senior dev | @c1pr1an |
 | Kev | Product Owner | @NabotKevin |
 
 
