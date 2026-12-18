@@ -11,17 +11,26 @@ validate, then commit or delete.
 PLAY_CONFIRM_REQUIRED=1 (set on the android-promote job): promote is a dry run
 unless --confirm is given, and --confirm needs --go (who gave the go).
 
+The back office starts the android-promote job through the API. It passes
+--result-id, and the job writes what happened to gs://$PROMOTE_BUCKET/promote/
+(results/<id>.json after a promote, state/<package>.json after a snapshot).
+The job's own account is the only writer of these two folders besides the API.
+
 Commands:
   next-version-code  print the highest versionCode Play knows for the app, plus 1
   upload             upload an AAB and release it on the internal track
   promote            copy an internal release to production (staged or 100 %)
   rollout            raise, halt, resume or complete the production rollout
   status             print the internal and production releases
+  snapshot           write the internal and production releases (with Google's review state) of
+                     several apps to the builds bucket, for the back office
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -31,6 +40,9 @@ import urllib.request
 API = "https://androidpublisher.googleapis.com/androidpublisher/v3"
 UPLOAD_API = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3"
 NOTES_MAX = 500
+STORAGE_API = "https://storage.googleapis.com/upload/storage/v1/b"
+RESULT_ID_RE = re.compile(r"^[a-f0-9-]{8,64}$")
+PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 
 
 class PlayError(Exception):
@@ -39,25 +51,26 @@ class PlayError(Exception):
         self.status = status
 
 
-_token = None
+_tokens = {}
+PLAY_SCOPE = "https://www.googleapis.com/auth/androidpublisher"
+STORAGE_SCOPE = "https://www.googleapis.com/auth/devstorage.read_write"
 
 
-def token():
-    global _token
-    if _token:
-        return _token
-    value = os.environ.get("PLAY_ACCESS_TOKEN", "")
+def token(scope=PLAY_SCOPE):
+    if scope in _tokens:
+        return _tokens[scope]
+    value = os.environ.get("PLAY_ACCESS_TOKEN", "") if scope == PLAY_SCOPE else ""
     if not value and os.environ.get("PLAY_TOKEN_SOURCE") == "metadata":
         req = urllib.request.Request(
             "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-            "?scopes=https://www.googleapis.com/auth/androidpublisher",
+            f"?scopes={scope}",
             headers={"Metadata-Flavor": "Google"},
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             value = json.loads(resp.read())["access_token"]
     if not value:
         sys.exit("PLAY_ACCESS_TOKEN is not set")
-    _token = value
+    _tokens[scope] = value
     return value
 
 
@@ -192,6 +205,107 @@ def describe(release):
     return f"{release.get('name') or '-'} ({', '.join(map(str, codes(release))) or '-'}), {release.get('status')}{rollout}"
 
 
+# ------------------------------------------------------------------ bucket (back office)
+
+def bucket_name():
+    return os.environ.get("PROMOTE_BUCKET", "")
+
+
+def bucket_put(name, obj):
+    """Writes one JSON object under promote/ in the builds bucket (the back office reads it)."""
+    bucket = bucket_name()
+    if not bucket:
+        raise PlayError(0, "PROMOTE_BUCKET is not set")
+    url = f"{STORAGE_API}/{bucket}/o?uploadType=media&name={urllib.parse.quote(name, safe='')}"
+    payload = json.dumps(obj, sort_keys=True).encode()
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=payload, method="POST", headers={
+            "Authorization": "Bearer " + token(STORAGE_SCOPE), "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30):
+                return
+        except urllib.error.HTTPError as e:
+            if e.code >= 500 and attempt < 2:
+                time.sleep(2 ** attempt * 2)
+                continue
+            raise PlayError(e.code, f"bucket write {name}: {e.read().decode(errors='replace')[:200]}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 2:
+                time.sleep(2 ** attempt * 2)
+                continue
+            raise PlayError(0, f"bucket write {name}: {e}") from None
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_result(result_id, event, message):
+    """The outcome of a promote, for the back office. Never fails the job: the log line is the record."""
+    if not result_id:
+        return
+    body = {k: v for k, v in event.items() if k != "severity"}
+    body.update(id=result_id, message=message, at=now_iso())
+    try:
+        bucket_put(f"promote/results/{result_id}.json", body)
+    except (PlayError, SystemExit) as e:
+        print(f"[result] could not write the result {result_id}: {e}", file=sys.stderr)
+
+
+def release_view(release, review_state=None):
+    return {
+        "name": release.get("name") or "",
+        "version_codes": codes(release),
+        "status": release.get("status") or "",
+        "user_fraction": release.get("userFraction"),
+        "review_state": review_state,
+    }
+
+
+def review_states(pkg):
+    """versionCode -> Google's review state of the production releases (IN_REVIEW, PUBLISHED, ...)."""
+    out = {}
+    listing = request("GET", f"{app(pkg)}/tracks/production/releases")
+    for rel in listing.get("releases") or []:
+        state = (rel.get("releaseLifecycleState") or "").replace("RELEASE_LIFECYCLE_STATE_", "")
+        for a in rel.get("activeArtifacts") or []:
+            if "versionCode" in a and state:
+                out[int(a["versionCode"])] = state
+    return out
+
+
+def app_state(pkg):
+    """What the back office shows for one app: the latest internal release and the production ones."""
+    with Edit(pkg) as edit:
+        internal = edit.track("internal").get("releases") or []
+        production = edit.track("production").get("releases") or []
+    try:
+        states, review_error = review_states(pkg), None
+    except PlayError as e:
+        states, review_error = {}, str(e)
+    done = [r for r in internal if r.get("status") == "completed" and codes(r)]
+    latest = max(done, key=lambda r: max(codes(r))) if done else None
+    live = sorted((r for r in production if codes(r)), key=lambda r: max(codes(r)), reverse=True)[:3]
+    return {
+        "package": pkg,
+        "generated_at": now_iso(),
+        "internal": release_view(latest) if latest else None,
+        "production": [release_view(r, next((states[c] for c in codes(r) if c in states), None)) for r in live],
+        "review_error": review_error,
+        "error": None,
+    }
+
+
+def write_state(pkg):
+    try:
+        state = app_state(pkg)
+    except (PlayError, SystemExit) as e:
+        state = {"package": pkg, "generated_at": now_iso(), "internal": None, "production": [],
+                 "review_error": None, "error": str(e)[:300]}
+    bucket_put(f"promote/state/{pkg}.json", state)
+    return state
+
+
 # ------------------------------------------------------------------ commands
 
 def cmd_next_version_code(args):
@@ -312,19 +426,20 @@ def pick_internal_release(edit, version_code):
 
 
 def cmd_promote(args):
-    rollout = float(args.rollout)
-    if not 0 < rollout <= 100:
-        sys.exit("rollout must be in ]0, 100]")
-    dry_run = args.dry_run
-    if os.environ.get("PLAY_CONFIRM_REQUIRED") == "1":
-        dry_run = dry_run or not args.confirm
-        if not dry_run and not args.go.strip():
-            sys.exit("--confirm needs --go: who gave the go for this release")
     event = {
         "event": "android_promote", "package": args.package, "requested_version_code": args.version_code,
-        "rollout": rollout, "dry_run": dry_run, "go": args.go, "requested_by": args.requested_by,
+        "rollout": args.rollout, "dry_run": True, "go": args.go, "requested_by": args.requested_by,
     }
     try:
+        rollout = float(args.rollout)
+        if not 0 < rollout <= 100:
+            sys.exit("rollout must be in ]0, 100]")
+        dry_run = args.dry_run
+        if os.environ.get("PLAY_CONFIRM_REQUIRED") == "1":
+            dry_run = dry_run or not args.confirm
+            if not dry_run and not args.go.strip():
+                sys.exit("--confirm needs --go: who gave the go for this release")
+        event.update(rollout=rollout, dry_run=dry_run)
         with Edit(args.package) as edit:
             source = pick_internal_release(edit, args.version_code)
             vc = max(codes(source))
@@ -362,12 +477,21 @@ def cmd_promote(args):
     except SystemExit as e:
         event.update(result="refused", reason=str(e.code), severity="WARNING")
         log_event(**event)
+        write_result(args.result_id, event, str(e.code))
         raise
     except PlayError as e:
         event.update(result="error", reason=str(e), severity="ERROR")
         log_event(**event)
+        write_result(args.result_id, event, str(e))
         raise
     log_event(**event)
+    write_result(args.result_id, event, verdict)
+    if not dry_run and args.result_id:
+        # The page shows the new production release at once. A failure here never undoes the send.
+        try:
+            write_state(args.package)
+        except (PlayError, SystemExit) as e:
+            print(f"[state] could not refresh the state of {args.package}: {e}", file=sys.stderr)
     summary([
         f"- **{args.package}**: production {event['production_before']} -> {describe(release)}: {verdict}",
     ])
@@ -422,6 +546,18 @@ def cmd_status(args):
     summary(lines)
 
 
+def cmd_snapshot(args):
+    packages = [p.strip() for p in args.packages.split(",") if p.strip()]
+    if not packages or len(packages) > 60 or not all(PACKAGE_RE.match(p) for p in packages):
+        sys.exit("--packages needs 1 to 60 package names")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        states = list(pool.map(write_state, packages))
+    failed = [s["package"] for s in states if s["error"]]
+    log_event(event="android_promote_snapshot", apps=len(states), failed=failed,
+              requested_by=args.requested_by, severity="WARNING" if failed else "NOTICE")
+    summary([f"snapshot: {len(states) - len(failed)} of {len(states)} apps read" + (f", failed: {', '.join(failed)}" if failed else "")])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -450,6 +586,7 @@ def main():
     s.add_argument("--confirm", action="store_true", help="act (needed when PLAY_CONFIRM_REQUIRED=1)")
     s.add_argument("--go", default="", help="who gave the go, logged with the promotion")
     s.add_argument("--requested-by", default="", help="who ran the command, logged with the promotion")
+    s.add_argument("--result-id", default="", help="write the outcome to promote/results/<id>.json (back office)")
     s.set_defaults(func=cmd_promote)
 
     s = sub.add_parser("rollout")
@@ -463,7 +600,14 @@ def main():
     s.add_argument("--package", required=True)
     s.set_defaults(func=cmd_status)
 
+    s = sub.add_parser("snapshot")
+    s.add_argument("--packages", required=True, help="comma separated package names")
+    s.add_argument("--requested-by", default="")
+    s.set_defaults(func=cmd_snapshot)
+
     args = p.parse_args()
+    if getattr(args, "result_id", "") and not RESULT_ID_RE.match(args.result_id):
+        sys.exit("--result-id must be a lowercase hex id")
     allowed = os.environ.get("PLAY_ALLOWED_COMMANDS")
     if allowed and args.command not in allowed.split(","):
         sys.exit(f"{args.command} is not allowed here (allowed: {allowed})")
