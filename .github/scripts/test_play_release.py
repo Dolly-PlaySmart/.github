@@ -8,6 +8,7 @@ import io
 import os
 import sys
 import unittest
+import uuid
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -215,6 +216,289 @@ class Snapshot(Run):
     def test_the_command_is_off_where_not_allowed(self):
         with mock.patch.dict(os.environ, {"PLAY_ALLOWED_COMMANDS": "promote,status"}):
             code, _, err = self.run_cli(FakePlay([], []), "snapshot", "--packages", PKG)
+        self.assertNotEqual(code, 0)
+        self.assertIn("not allowed", err)
+
+
+START = 1_797_588_000  # 2026-12-18T10:00:00Z
+
+
+class FakeBucket:
+    """The builds bucket: generations, create-only writes, Cloud Storage's own creation time."""
+
+    def __init__(self):
+        self.now = START
+        self.objects = {}
+        self.counter = 0
+
+    def put(self, name, obj):
+        self.counter += 1
+        self.objects[name] = {"obj": obj, "gen": self.counter, "created": self.now}
+
+    def create(self, name, obj):
+        if name in self.objects:
+            return False
+        self.put(name, obj)
+        return True
+
+    def replace(self, name, obj, generation):
+        if name not in self.objects or str(self.objects[name]["gen"]) != str(generation):
+            return False
+        self.put(name, obj)
+        return True
+
+    def get(self, name):
+        o = self.objects.get(name)
+        return (o["obj"], str(o["gen"])) if o else None
+
+    def delete(self, name):
+        self.objects.pop(name, None)
+
+    def list(self, prefix):
+        items = [{"name": n, "created": o["created"]} for n, o in self.objects.items() if n.startswith(prefix)]
+        return sorted(items, key=lambda i: i["created"])
+
+    def enqueue(self, **fields):
+        rid = fields.pop("id", None) or str(uuid.uuid4())
+        self.put(f"promote/queue/{rid}.json", fields)
+        return rid
+
+    def result(self, rid):
+        return (self.get(f"promote/results/{rid}.json") or (None,))[0]
+
+
+class QueueTest(Run):
+    def setUp(self):
+        super().setUp()
+        self.bucket = FakeBucket()
+        env = mock.patch.dict(os.environ, {"PROMOTE_ALLOWED_EMAILS": "kevin@dolly.gg,Ayrton@dolly.gg"})
+        env.start()
+        self.addCleanup(env.stop)
+        for name, fn in (("bucket_put", self.bucket.put), ("bucket_create", self.bucket.create),
+                         ("bucket_replace", self.bucket.replace), ("bucket_get", self.bucket.get),
+                         ("bucket_delete", self.bucket.delete), ("bucket_list", self.bucket.list)):
+            p = mock.patch.object(pr, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        clock = mock.patch.object(pr.time, "time", lambda: self.bucket.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.written = self.bucket.objects  # the parent's helpers read self.written
+
+    def queue(self, play):
+        return self.run_cli(play, "queue")
+
+    def validate(self, play, by="kevin@dolly.gg", code=48, rollout=100, notes="copy-production"):
+        rid = self.bucket.enqueue(kind="validate", requested_by=by, package=PKG, version_code=code, rollout=rollout, notes=notes)
+        self.queue(play)
+        return rid
+
+    def send(self, vid, by="kevin@dolly.gg", code=48, rollout=100, notes="copy-production"):
+        return self.bucket.enqueue(kind="send", requested_by=by, package=PKG, version_code=code, rollout=rollout, notes=notes, validation_id=vid)
+
+
+class QueueRules(QueueTest):
+    def test_a_validate_is_a_dry_run_that_records_what_it_validated(self):
+        play = FakePlay(internal(48), production(46))
+        rid = self.validate(play)
+        result = self.bucket.result(rid)
+        self.assertEqual((result["result"], result["dry_run"], result["notes_mode"], result["rollout"]), ("dry_run", True, "copy-production", 100.0))
+        self.assertFalse(play.committed)
+        self.assertIn(f"promote/claims/{rid}.json", self.bucket.objects)
+        self.assertNotIn(f"promote/locks/{PKG}.json", self.bucket.objects)
+
+    def test_a_validate_never_commits_even_without_the_confirm_switch(self):
+        play = FakePlay(internal(48), production(46))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PLAY_CONFIRM_REQUIRED")
+            self.validate(play)
+        self.assertFalse(play.committed)
+
+    def test_a_send_after_a_validation_commits_with_a_go_written_by_the_job(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play, rollout=20)
+        self.bucket.now += 120
+        sid = self.send(vid, rollout=20)
+        self.queue(play)
+        self.assertTrue(play.committed)
+        result = self.bucket.result(sid)
+        self.assertEqual((result["result"], result["go"], result["requested_by"]), ("sent_for_review", "kevin@dolly.gg in back office, 2026-12-18", "kevin@dolly.gg"))
+        self.assertIn(f"promote/used/{vid}.json", self.bucket.objects)
+        self.assertIn("promote/state/" + PKG + ".json", self.bucket.objects)
+        self.assertNotIn(f"promote/locks/{PKG}.json", self.bucket.objects)
+
+    def test_the_go_in_the_request_is_ignored(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play)
+        sid = self.bucket.enqueue(kind="send", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100,
+                                  notes="copy-production", validation_id=vid, go="someone else", confirm=True, dry_run=True)
+        self.queue(play)
+        self.assertEqual(self.bucket.result(sid)["go"], "kevin@dolly.gg in back office, 2026-12-18")
+
+    def test_a_send_without_a_validation_is_refused(self):
+        play = FakePlay(internal(48), production(46))
+        sid = self.send(str(uuid.uuid4()))
+        self.queue(play)
+        self.assertFalse(play.committed)
+        self.assertEqual(self.bucket.result(sid)["code"], "validation_missing")
+
+    def test_a_send_must_match_the_validation(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play)
+        for name, kwargs in (("rollout", {"rollout": 50}), ("code", {"code": 49}), ("notes", {"notes": "none"}), ("person", {"by": "ayrton@dolly.gg"})):
+            sid = self.send(vid, **kwargs)
+            self.queue(play)
+            self.assertEqual(self.bucket.result(sid)["code"], "validation_missing", name)
+        self.assertFalse(play.committed)
+        self.assertNotIn(f"promote/used/{vid}.json", self.bucket.objects)
+
+    def test_the_result_of_a_send_is_not_a_validation(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play)
+        first = self.send(vid)
+        self.queue(play)
+        again = self.send(first)
+        self.queue(play)
+        self.assertEqual(self.bucket.result(again)["code"], "validation_missing")
+        self.assertEqual(len(play.puts), 2)  # the dry run and the one send
+
+    def test_a_validation_older_than_15_minutes_is_refused(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play)
+        self.bucket.now += 16 * 60
+        sid = self.send(vid)
+        self.queue(play)
+        self.assertEqual(self.bucket.result(sid)["code"], "validation_expired")
+        self.assertFalse(play.committed)
+
+    def test_a_validation_sends_once(self):
+        play = FakePlay(internal(48), production(46))
+        vid = self.validate(play)
+        self.send(vid)
+        self.queue(play)
+        second = self.send(vid)
+        self.queue(play)
+        self.assertEqual(self.bucket.result(second)["code"], "validation_used")
+        self.assertEqual(len(play.puts), 2)
+
+    def test_only_the_people_on_the_job_list(self):
+        play = FakePlay(internal(48), production(46))
+        rid = self.validate(play, by="someone@dolly.gg")
+        self.assertEqual(self.bucket.result(rid)["code"], "not_allowed")
+        self.assertEqual(play.puts, [])
+        with mock.patch.dict(os.environ, {"PROMOTE_ALLOWED_EMAILS": ""}):
+            rid = self.validate(play)
+        self.assertEqual(self.bucket.result(rid)["code"], "not_allowed")
+        rid = self.validate(play, by="AYRTON@dolly.gg")  # the list is not case sensitive
+        self.assertEqual(self.bucket.result(rid)["result"], "dry_run")
+
+    def test_bad_requests_never_reach_google(self):
+        play = FakePlay(internal(48), production(46))
+        good = dict(kind="validate", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100, notes="none")
+        bad = [
+            {**good, "kind": "rollout"}, {**good, "kind": "halt"}, {**good, "rollout": 0}, {**good, "rollout": 101},
+            {**good, "rollout": "100"}, {**good, "rollout": True}, {**good, "notes": "custom"}, {**good, "package": "../x"},
+            {**good, "version_code": 0}, {**good, "version_code": "48"}, {**good, "requested_by": "kevin"},
+            {**good, "kind": "send"}, {**good, "kind": "send", "validation_id": "../x"}, {**good, "kind": "snapshot"},
+            {"kind": "snapshot", "packages": ["x"]}, {"kind": "snapshot", "packages": []},
+        ]
+        ids = [self.bucket.enqueue(**fields) for fields in bad]
+        self.queue(play)
+        for rid, fields in zip(ids, bad):
+            self.assertEqual(self.bucket.result(rid)["result"], "refused", fields)
+        self.assertEqual(play.puts, [])
+        self.assertFalse(play.committed)
+
+    def test_a_request_older_than_5_minutes_is_dropped_untouched(self):
+        play = FakePlay(internal(48), production(46))
+        rid = self.bucket.enqueue(kind="validate", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100, notes="none")
+        self.bucket.now += 6 * 60
+        self.queue(play)
+        self.assertIsNone(self.bucket.result(rid))
+        self.assertNotIn(f"promote/claims/{rid}.json", self.bucket.objects)
+
+    def test_a_request_is_taken_by_one_execution_only(self):
+        play = FakePlay(internal(48), production(46))
+        rid = self.bucket.enqueue(kind="validate", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100, notes="none")
+        self.bucket.create(f"promote/claims/{rid}.json", {"at": "x"})  # another execution took it
+        self.queue(play)
+        self.assertIsNone(self.bucket.result(rid))
+        self.assertEqual(play.puts, [])
+        self.queue(play)  # a second pass of the same execution does not run it twice either
+        done = self.validate(play)
+        self.queue(play)
+        self.assertEqual(len(play.puts), 1)
+        self.assertEqual(self.bucket.result(done)["result"], "dry_run")
+
+    def test_an_empty_queue_ends_at_once(self):
+        play = FakePlay(internal(48), production(46))
+        code, out, _ = self.queue(play)
+        self.assertEqual(code, 0)
+        self.assertIn("0 request(s) run", out)
+
+
+class QueueLocks(QueueTest):
+    def lock(self, holder, at):
+        self.bucket.put(f"promote/locks/{PKG}.json", {"id": holder, "at": at})
+
+    def test_a_fresh_lock_of_a_running_job_refuses_with_app_busy(self):
+        play = FakePlay(internal(48), production(46))
+        self.lock(str(uuid.uuid4()), pr.now_iso())
+        self.bucket.now += 600  # 10 minutes: the job's timeout, not stale yet
+        rid = self.validate(play)
+        self.assertEqual(self.bucket.result(rid)["code"], "app_busy")
+        self.assertEqual(play.puts, [])
+
+    def test_a_lock_older_than_11_minutes_is_stale(self):
+        play = FakePlay(internal(48), production(46))
+        self.lock(str(uuid.uuid4()), pr.now_iso())
+        self.bucket.now += 11 * 60 + 1
+        rid = self.validate(play)
+        self.assertEqual(self.bucket.result(rid)["result"], "dry_run")
+
+    def test_a_lock_whose_job_wrote_its_result_is_free(self):
+        play = FakePlay(internal(48), production(46))
+        holder = str(uuid.uuid4())
+        self.bucket.put(f"promote/results/{holder}.json", {"result": "dry_run"})
+        self.lock(holder, pr.now_iso())
+        rid = self.validate(play)
+        self.assertEqual(self.bucket.result(rid)["result"], "dry_run")
+
+    def test_the_lock_is_released_when_google_refuses(self):
+        play = FakePlay(internal(48), production(48))
+        rid = self.validate(play)
+        self.assertEqual(self.bucket.result(rid)["result"], "refused")
+        self.assertNotIn(f"promote/locks/{PKG}.json", self.bucket.objects)
+
+    def test_two_apps_do_not_wait_for_each_other(self):
+        play = FakePlay(internal(48), production(46))
+        self.bucket.put("promote/locks/gg.dolly.other.json", {"id": str(uuid.uuid4()), "at": pr.now_iso()})
+        self.assertEqual(self.bucket.result(self.validate(play))["result"], "dry_run")
+
+
+class QueueSnapshotAndCleanup(QueueTest):
+    def test_a_snapshot_needs_no_allow_list_and_writes_the_states(self):
+        play = FakePlay(internal(48), production(46))
+        self.bucket.enqueue(id="snapshot-1", kind="snapshot", requested_by="anyone@dolly.gg", packages=[PKG, "gg.dolly.other"])
+        self.queue(play)
+        self.assertIn(f"promote/state/{PKG}.json", self.bucket.objects)
+        self.assertIn("promote/state/gg.dolly.other.json", self.bucket.objects)
+
+    def test_old_queue_entries_and_claims_are_deleted_fresh_ones_stay(self):
+        play = FakePlay(internal(48), production(46))
+        old = self.bucket.enqueue(kind="validate", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100, notes="none")
+        self.bucket.create(f"promote/claims/{old}.json", {"at": "x"})
+        self.bucket.now += 25 * 3600
+        fresh = self.bucket.enqueue(kind="validate", requested_by="kevin@dolly.gg", package=PKG, version_code=48, rollout=100, notes="none")
+        self.queue(play)
+        self.assertNotIn(f"promote/queue/{old}.json", self.bucket.objects)
+        self.assertNotIn(f"promote/claims/{old}.json", self.bucket.objects)
+        self.assertIn(f"promote/queue/{fresh}.json", self.bucket.objects)
+        self.assertIn(f"promote/results/{fresh}.json", self.bucket.objects)
+
+    def test_the_queue_command_is_allowed_only_where_listed(self):
+        with mock.patch.dict(os.environ, {"PLAY_ALLOWED_COMMANDS": "promote,status"}):
+            code, _, err = self.queue(FakePlay([], []))
         self.assertNotEqual(code, 0)
         self.assertIn("not allowed", err)
 
