@@ -345,8 +345,8 @@ localization_baseline() { # project dir
   local envs=(-e GH_TOKEN)
   [ "$LOC_ENABLED" = true ] || return 0
   if [ "$REPO" = "$LOC_HOST_REPO" ]; then log "$REPO localization baseline: skipped (host app)"; return 0; fi
-  if ! grep -rqs --include='*.cs' -e ExportBaselineBatch "$dir"/Library/PackageCache/gg.dolly.playsmart.extension.sdk@*/ \
-      "$dir/Packages/gg.dolly.playsmart.extension.sdk/"; then
+  # Exact marker from the current build's compiled SDK (AndroidBuilderBatch), never cached sources.
+  if ! grep -Fxq "[AndroidBuilder] LOCALIZATION_BASELINE_METHOD $LOC_METHOD" "$OUT/unity-build.log" 2> /dev/null; then
     log "$REPO localization baseline: skipped (extension SDK without ExportBaselineBatch)"; return 0
   fi
   if ! mkdir -p "$LOC_STAGING" || ! stage_dir=$(mktemp -d "$LOC_STAGING/$RUN_ID.$REPO.XXXXXX"); then
@@ -362,11 +362,22 @@ localization_baseline() { # project dir
     -executeMethod "$LOC_METHOD" -baselineOut "$out" -logFile "$logfile" > "$stage_dir/stdout.log" 2>&1
   code=$?
   scrub "$logfile" "$stage_dir/stdout.log"
-  LOC_BASELINE=$(LOCALIZATION_BASELINE_URL=$LOC_URL LOCALIZATION_BASELINE_TOKEN=$LOC_TOKEN timeout 120 \
+  LOC_BASELINE=$(timeout 120 \
     python3 -I "$TOOLS/android-builder/localization_baseline.py" run --baseline-out "$out" --log "$logfile" \
     --log "$stage_dir/stdout.log" --app "$PACKAGE" --version-code "$VERSION_CODE" --out-dir "$OUT" \
-    --exit-code "$code" --dry-run "$DRY_RUN" 2> "$stage_dir/helper.log") ||
+    --exit-code "$code" --dry-run "$DRY_RUN" --validate-only 2> "$stage_dir/helper.log") ||
     { LOC_BASELINE='{"status":"failed","reason":"validation helper error"}'; rm -f "$OUT/$LOC_ARTIFACT"; }
+  # Optional comparison: own short deadline; failure only marks comparison unavailable, keeps artifact and keys.
+  if [ "$DRY_RUN" != true ] && [ -f "$OUT/$LOC_ARTIFACT" ]; then
+    local compared
+    if compared=$(printf '%s' "$LOC_BASELINE" | LOCALIZATION_BASELINE_URL=$LOC_URL LOCALIZATION_BASELINE_TOKEN=$LOC_TOKEN \
+        timeout --kill-after=2s 15s python3 -I "$TOOLS/android-builder/localization_baseline.py" compare-artifact \
+        --app "$PACKAGE" --version-code "$VERSION_CODE" --out-dir "$OUT" 2>> "$stage_dir/helper.log") && [ -n "$compared" ]; then
+      LOC_BASELINE=$compared
+    else
+      echo "comparison unavailable (timeout or error)" >> "$stage_dir/helper.log"
+    fi
+  fi
   log "$REPO localization baseline: $(tail -1 "$stage_dir/helper.log" 2> /dev/null | cut -c1-300)"
   rm -f -- "$out" "$stage_dir/stdout.log" "$stage_dir/helper.log"
   rmdir -- "$stage_dir" 2> /dev/null || true
@@ -459,7 +470,12 @@ build_app() {
   stage build
   t=$(date +%s)
   rm -f "$OUT/$PACKAGE.aab"
-  unity_retry "$dir" Build "$OUT/unity-build.log" built AB_KS_PASS AB_KA_PASS
+  local -a baseline_probe=()
+  if [ "$LOC_ENABLED" = true ] && [ "$REPO" != "$LOC_HOST_REPO" ]; then
+    local -x AB_LOCALIZATION_BASELINE_PROBE=true
+    baseline_probe+=(AB_LOCALIZATION_BASELINE_PROBE)
+  fi
+  unity_retry "$dir" Build "$OUT/unity-build.log" built AB_KS_PASS AB_KA_PASS "${baseline_probe[@]}"
   built || { fail "build failed: $(unity_error "$OUT/unity-build.log"), see unity-build.log"; return 1; }
   T_BUILD=$(( $(date +%s) - t ))
 

@@ -25,7 +25,7 @@ It replaces the GitHub Actions build (the Actions budget stays at $0).
   `android-localization-baseline` is `true`. After the AAB checks, `run.sh` runs the extension SDK's
   `ExportBaselineBatch` into a staging file outside the run folder (10 min limit), validates it and keeps it as
   `postbuild-localization-baseline.json` next to the AAB. Except on dry runs it compares the keys with the last
-  baseline through the optional read-only lookup (`android-localization-baseline-url` metadata, bearer in the secret
+  baseline through a separate 15-second read-only lookup (failure never drops the export) (`android-localization-baseline-url` metadata, bearer in the secret
   `android-builder-localization-baseline-token`). Best effort: it never changes the build or release status. Skipped
   for `playsmart-app` and for extension SDKs without the method. The Prepare Release baselines are unchanged.
 - `set-secrets.sh`: run by Ayrton in his own terminal to store the passwords and tokens in Secret Manager.

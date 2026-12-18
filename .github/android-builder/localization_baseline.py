@@ -301,7 +301,7 @@ def compare(keys, app, url, token, fetch=None):
 
 # --- runner entry point -------------------------------------------------------------------------------------
 
-def run(baseline_out, logs, app, version, out_dir, exit_code, dry_run, env=None, fetch=None):
+def run(baseline_out, logs, app, version, out_dir, exit_code, dry_run, env=None, fetch=None, validate_only=False):
     env = os.environ if env is None else env
     dest = os.path.join(out_dir, ARTIFACT)
     _remove(dest)
@@ -323,9 +323,28 @@ def run(baseline_out, logs, app, version, out_dir, exit_code, dry_run, env=None,
     result = {"status": "exported", "keys": len(keys), "locales": locales, "artifact": ARTIFACT}
     if dry_run:
         result["comparison"] = {"status": "skipped", "reason": "dry_run"}
+    elif validate_only:
+        # Keep this result if the separate, optional comparison times out or cannot start.
+        result["comparison"] = _unavailable("comparison_not_completed")
     else:
         result["comparison"] = compare(keys, app, env.get(URL_ENV, ""), env.get(TOKEN_ENV, ""), fetch)
     return result
+
+
+def compare_artifact(diagnostic, app, version, out_dir, env=None, fetch=None):
+    """Compare an already validated, retained export; never deletes it. Raises on a malformed diagnostic."""
+    env = os.environ if env is None else env
+    result = json.loads(diagnostic)
+    if not isinstance(result, dict):
+        raise ValueError("malformed diagnostic")
+    if result.get("status") != "exported":
+        return result
+    try:
+        data = parse_json(read_regular_file(os.path.join(out_dir, ARTIFACT)))
+        keys, _ = validate_baseline(data, app, int(version))
+    except (Invalid, ValueError):
+        return dict(result, comparison=_unavailable("retained artifact unreadable"))
+    return dict(result, comparison=compare(keys, app, env.get(URL_ENV, ""), env.get(TOKEN_ENV, ""), fetch))
 
 
 def _reason_text(result):
@@ -403,9 +422,17 @@ def main(argv=None):
     cmd.add_argument("--out-dir", required=True)
     cmd.add_argument("--exit-code", type=int, required=True)
     cmd.add_argument("--dry-run", choices=("true", "false"), default="false")
+    cmd.add_argument("--validate-only", action="store_true", help="retain the export before any optional lookup")
+    cmp = sub.add_parser("compare-artifact", help="compare the retained export; diagnostic JSON on stdin")
+    cmp.add_argument("--app", required=True)
+    cmp.add_argument("--version-code", required=True)
+    cmp.add_argument("--out-dir", required=True)
     args = parser.parse_args(argv)
-    result = run(args.baseline_out, args.log, args.app, args.version_code, args.out_dir, args.exit_code,
-                 args.dry_run == "true")
+    if args.command == "compare-artifact":
+        result = compare_artifact(sys.stdin.read(), args.app, args.version_code, args.out_dir)
+    else:
+        result = run(args.baseline_out, args.log, args.app, args.version_code, args.out_dir, args.exit_code,
+                     args.dry_run == "true", validate_only=args.validate_only)
     print(json.dumps(result, separators=(",", ":")))
     print(describe(result), file=sys.stderr)
     return 0

@@ -226,6 +226,31 @@ class ExportTests(OfflineTestCase):
         self.assertEqual(result["comparison"]["status"], "skipped")
         self.assertEqual(fetch.calls, [])
 
+    def test_validate_only_retains_export_without_touching_lookup(self):
+        self.write()
+        fetch = FakeFetch(error=AssertionError("unexpected lookup"))
+        env = {lb.URL_ENV: URL, lb.TOKEN_ENV: TOKEN}
+        result = lb.run(self.baseline_out, [self.log], APP, str(CODE), self.out, 0,
+                        False, env, fetch, validate_only=True)
+        self.assertEqual(fetch.calls, [])
+        self.assertEqual(result["status"], "exported")
+        self.assertEqual(result["comparison"]["status"], "unavailable")
+        self.assertTrue(os.path.isfile(self.artifact))
+
+    def test_separate_comparison_failure_keeps_the_retained_artifact(self):
+        self.write()
+        original = self.run_export()
+        env = {lb.URL_ENV: URL, lb.TOKEN_ENV: TOKEN}
+        bad = FakeFetch(error=TimeoutError("fixture"))
+        result = lb.compare_artifact(json.dumps(original), APP, CODE, self.out, env, bad)
+        self.assertEqual(result["status"], "exported")
+        self.assertEqual(result["comparison"], {"status": "unavailable", "reason": "network"})
+        self.assertTrue(os.path.isfile(self.artifact))
+        good = FakeFetch(200, remote(["menu.play"]))
+        result = lb.compare_artifact(json.dumps(original), APP, CODE, self.out, env, good)
+        self.assertEqual(result["comparison"], {"status": "known", "new_keys": 1, "removed_keys": 0})
+        self.assertTrue(os.path.isfile(self.artifact))
+
     def test_comparison_does_not_expose_url_or_token(self):
         self.write()
         fetch = FakeFetch(200, remote(["menu.play", "menu.gone"]))

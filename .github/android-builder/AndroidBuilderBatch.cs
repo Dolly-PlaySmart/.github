@@ -146,11 +146,27 @@ public static class AndroidBuilderBatch
             });
             Debug.Log($"{Tag}BUILD {report.summary.result} size={report.summary.totalSize} errors={report.summary.totalErrors} time={report.summary.totalTime}");
             if (report.summary.result != BuildResult.Succeeded) EditorApplication.Exit(2);
+            else if (Environment.GetEnvironmentVariable("AB_LOCALIZATION_BASELINE_PROBE") == "true")
+                EmitBaselineMarker();
         }
         catch (Exception e)
         {
             Fail(6, e.ToString());
         }
+    }
+
+    // Read the type Unity actually loaded, not any other SDK revision on disk. Optional and never a build gate.
+    private static void EmitBaselineMarker()
+    {
+        try
+        {
+            Type release = Find("PlaySmart.Extension.Editor.Localization.PlaySmartRemoteCopyRelease");
+            MethodInfo method = release?.GetMethod("ExportBaselineBatch", BindingFlags.Public | BindingFlags.Static,
+                null, Type.EmptyTypes, null);
+            if (method != null && method.ReturnType == typeof(void))
+                Debug.Log($"{Tag}LOCALIZATION_BASELINE_METHOD {release.FullName}.{method.Name}");
+        }
+        catch (Exception) { }
     }
 
     // "PlaySmart > Disable Certificate Pinning" is an EditorPrefs switch of the SDK: it is forced off here.
